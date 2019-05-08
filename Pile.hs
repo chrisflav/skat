@@ -20,7 +20,7 @@ instance Countable (CardS p) Int where
     count = count . getCard
 
 data Hand = Hand1 | Hand2 | Hand3
-            deriving (Show, Eq)
+            deriving (Show, Eq, Ord)
 
 next :: Hand -> Hand
 next Hand1 = Hand2
@@ -77,6 +77,11 @@ cleanTable winner ps@(Piles hs pld skt) = Piles hs pld' skt
 
 tableCards :: Piles -> [Card]
 tableCards (Piles _ pld _) = filterMap (f . getPile) getCard pld
+    where f (Table _) = True
+          f _         = False
+
+tableCardsS :: Piles -> [CardS Played]
+tableCardsS (Piles _ pld _) = filter (f . getPile) pld
     where f (Table _) = True
           f _         = False
 

@@ -8,7 +8,8 @@ import Data.Ord
 import Card
 import Skat
 import Pile
-import Player
+import Player (chooseCard, Players(..), Player(..), PL(..),
+    updatePlayer, playersToList, player)
 import Utils (shuffle)
 
 compareRender :: Card -> Card -> Ordering
@@ -19,22 +20,32 @@ compareRender (Card t1 c1) (Card t2 c2) = case compare c1 c2 of
 sortRender :: [Card] -> [Card]
 sortRender = sortBy compareRender
 
-turn :: Hand -> Skat (Int, Int)
-turn n = do
+turnGeneric :: (PL -> Skat Card)
+            -> Int
+            -> Hand
+            -> Skat (Int, Int)
+turnGeneric playFunc depth n = do
     table <- getp tableCards
     ps <- gets players
     let p = player ps n
     hand <- getp $ handCards n
+    trCol <- gets trumpColour
     case length table of
-        0 -> play p >> turn (next n)
+        0 -> playFunc p >> turnGeneric playFunc depth (next n)
         1 -> do
-            modify $ setTurnColour (Just $ getColour $ head table)
-            play p
-            turn (next n)
-        2 -> play p >> turn (next n)
+            modify $ setTurnColour
+                (Just $ effectiveColour trCol $ head table)
+            playFunc p
+            turnGeneric playFunc depth (next n)
+        2 -> playFunc p >> turnGeneric playFunc depth (next n)
         3 -> do
             w <- evaluateTable
-            if length hand == 0 then countGame else turn w
+            if depth <= 1 || length hand == 0
+                then countGame
+                else turnGeneric playFunc (depth - 1) w
+
+turn :: Hand -> Skat (Int, Int)
+turn n = turnGeneric play 10 n
 
 evaluateTable :: Skat Hand
 evaluateTable = do
@@ -42,7 +53,7 @@ evaluateTable = do
     turnCol <- gets turnColour
     table <- getp tableCards
     ps <- gets players
-    let winningCard = head $ sortCards trumpCol turnCol table
+    let winningCard = highestCard trumpCol turnCol table
     Just winnerHand <- getp $ originOfCard winningCard
     let winner = player ps winnerHand
     modifyp $ cleanTable (team winner)
@@ -52,29 +63,26 @@ evaluateTable = do
 countGame :: Skat (Int, Int)
 countGame = getp count
 
-play :: Player p => p -> Skat Card
+play :: (Show p, Player p) => p -> Skat Card
 play p = do
-    table <- getp tableCards
+    liftIO $ putStrLn "playing"
+    table <- getp tableCardsS
     turnCol <- gets turnColour
     trump <- gets trumpColour
     hand <- getp $ handCards (hand p)
-    let card = chooseCard p trump turnCol hand
+    fallen <- getp played
+    (card, p') <- chooseCard p table fallen hand
+    modifyPlayers $ updatePlayer p'
     modifyp $ playCard card
+    ps <- fmap playersToList $ gets players
+    table' <- getp tableCardsS
+    ps' <- mapM (\p -> onCardPlayed p (head table')) ps
+    mapM_ (modifyPlayers . updatePlayer) ps'
     return card
 
----- TESTING VARS
-
-env :: SkatEnv
-env = SkatEnv piles Nothing Spades playersExamp
-    where piles = distribute allCards 
-
-playersExamp :: Players
-playersExamp = Players
-    (PL $ Stupid Team Hand1)
-    (PL $ Stupid Team Hand2)
-    (PL $ Stupid Single Hand3)
-
-shuffledEnv :: IO SkatEnv
-shuffledEnv = do
-    cards <- shuffleCards
-    return $ SkatEnv (distribute cards) Nothing Spades playersExamp
+playOpen :: (Show p, Player p) => p -> Skat Card
+playOpen p = do
+    --liftIO $ putStrLn $ show (hand p) ++ " playing open"
+    card <- chooseCardOpen p
+    modifyp $ playCard card
+    return card

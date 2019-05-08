@@ -35,7 +35,7 @@ data Colour = Diamonds
               deriving (Eq, Ord, Show, Enum, Read)
 
 data Card = Card Type Colour
-            deriving (Eq, Show)
+            deriving (Eq, Show, Ord)
 
 getColour :: Card -> Colour
 getColour (Card _ c) = c
@@ -74,18 +74,21 @@ compareCards :: Colour
              -> Ordering
 compareCards _ _ (Card Jack col1) (Card Jack col2) = compare col1 col2
 compareCards trumpCol turnCol c1@(Card tp1 col1) c2@(Card tp2 col2) =
-    case compare trp1 trp2 of
-        EQ ->
-            case compare (col1 `equals` turnCol)
-                         (col2 `equals` turnCol) of
-                EQ -> compare tp1 tp2
-                v -> v
-        v  -> v
+    case (trp1, trp2) of
+        (True, True) -> compare tp1 tp2
+        (False, False) -> case compare (col1 `equals` turnCol)
+                                       (col2 `equals` turnCol) of
+                            EQ -> compare tp1 tp2
+                            v -> v
+        _ -> compare trp1 trp2
   where trp1 = isTrump trumpCol c1
         trp2 = isTrump trumpCol c2
 
 sortCards :: Colour -> Maybe Colour -> [Card] -> [Card]
 sortCards trumpCol turnCol cs = sortBy (compareCards trumpCol turnCol) cs
+
+highestCard :: Colour -> Maybe Colour -> [Card] -> Card
+highestCard trumpCol turnCol cs = maximumBy (compareCards trumpCol turnCol) cs
 
 shuffleCards :: IO [Card]
 shuffleCards = do
