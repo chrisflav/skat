@@ -6,6 +6,7 @@ module Card where
 import Data.List
 import System.Random (newStdGen)
 import Utils
+import Control.DeepSeq
 
 class Countable a b where
     count :: a -> b
@@ -56,6 +57,9 @@ instance Countable Card Int where
 
 instance Countable [Card] Int where
     count = sum . map count
+
+instance NFData Card where
+    rnf (Card t c) = t `seq` c `seq` ()
 
 equals :: Colour -> Maybe Colour -> Bool
 equals col (Just x) = col == x
