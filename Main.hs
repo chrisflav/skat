@@ -9,7 +9,7 @@ import Player
 import Pile
 
 import AI.Stupid
-import AI.Human
+import AI.Socket
 import AI.Rulebased
 
 main :: IO ()
@@ -28,7 +28,9 @@ runAI = do
         cs = handCards Hand3 ps
         trs = filter (isTrump Spades) cs
     if length trs >= 5 && any ((==32) . getID) cs
-        then fst <$> evalStateT (turn Hand1) env
+        then do
+            pts <- fst <$> evalStateT (turn Hand1) env
+            if pts > 60 then return 1 else return 0
         else runAI
 
 env :: SkatEnv
@@ -42,7 +44,7 @@ envStupid = SkatEnv piles Nothing Spades pls2
 playersExamp :: Players
 playersExamp = Players
     (PL $ Stupid Team Hand1)
-    (PL $ Stupid Team Hand2)
+    (PL $ mkSocketEnv Team Hand2)
     (PL $ mkAIEnv Single Hand3 10)
 
 pls2 :: Players
