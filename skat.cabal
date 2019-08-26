@@ -4,16 +4,16 @@ cabal-version: 1.12
 --
 -- see: https://github.com/sol/hpack
 --
--- hash: e2db48733c92b94d7f2d8f4991dd2f7cec26d59666cd3c618710a8a3c22616d0
+-- hash: 7078fc755d3536fcab0640c96ca98d8f9885b803c53bf7c406205785259b93f2
 
 name:           skat
 version:        0.1.0.0
-description:    Please see the README on GitHub at <https://github.com/githubuser/skat#readme>
+description:    Please see the README on Gitea at <https://git.flavigny.de/christian/skat>
 homepage:       https://github.com/githubuser/skat#readme
 bug-reports:    https://github.com/githubuser/skat/issues
-author:         Author name here
-maintainer:     example@example.com
-copyright:      2019 Author name here
+author:         flavis
+maintainer:     christian@flavigny.de
+copyright:      2019
 license:        BSD3
 license-file:   LICENSE
 build-type:     Simple
