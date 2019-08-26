@@ -4,10 +4,10 @@ cabal-version: 1.12
 --
 -- see: https://github.com/sol/hpack
 --
--- hash: 7078fc755d3536fcab0640c96ca98d8f9885b803c53bf7c406205785259b93f2
+-- hash: fd93323d8ea488caa20459179e7d1d829224ee7976b53721e476514efba64baa
 
 name:           skat
-version:        0.1.0.0
+version:        0.1.0.1
 description:    Please see the README on Gitea at <https://git.flavigny.de/christian/skat>
 homepage:       https://github.com/githubuser/skat#readme
 bug-reports:    https://github.com/githubuser/skat/issues
