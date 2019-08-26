@@ -1,16 +1,21 @@
 module Main where
 
 import Control.Monad.State
+import Control.Monad.Reader
+import Control.Concurrent
 
-import Card
+import qualified Network.WebSockets as WS
+import qualified Data.ByteString.Lazy.Char8 as BS
+
 import Skat
-import Operations
-import Player
-import Pile
+import Skat.Card
+import Skat.Operations
+import Skat.Player
+import Skat.Pile
 
-import AI.Stupid
-import AI.Human
-import AI.Rulebased
+import Skat.AI.Stupid
+import Skat.AI.Online
+import Skat.AI.Rulebased
 
 main :: IO ()
 main = testAI 10
@@ -28,7 +33,9 @@ runAI = do
         cs = handCards Hand3 ps
         trs = filter (isTrump Spades) cs
     if length trs >= 5 && any ((==32) . getID) cs
-        then fst <$> evalStateT (turn Hand1) env
+        then do
+            pts <- fst <$> evalStateT (turn Hand1) env
+            if pts > 60 then return 1 else return 0
         else runAI
 
 env :: SkatEnv
@@ -66,3 +73,14 @@ env2 = SkatEnv piles Nothing Spades playersExamp
           h3 = map (putAt Hand3) hand3
           piles = Piles (h1 ++ h2 ++ h3) [] []
 
+runWebSocketServer :: IO ()
+runWebSocketServer = do
+    WS.runServer "localhost" 4243 application
+
+application :: WS.PendingConnection -> IO ()
+application pending = do
+    conn <- WS.acceptRequest pending
+    putStrLn "someone connected"
+    forever $ do
+        msg <- WS.receiveData conn
+        putStrLn $ BS.unpack msg

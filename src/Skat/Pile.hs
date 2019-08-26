@@ -1,13 +1,15 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE OverloadedStrings #-}
 
-module Pile where
+module Skat.Pile where
 
 import Data.List
-
-import Card
-import Utils
+import Data.Aeson
 import Control.Exception
+
+import Skat.Card
+import Skat.Utils
 
 data Team = Team | Single
             deriving (Show, Eq, Ord, Enum)
@@ -18,6 +20,10 @@ data CardS p = CardS { getCard :: Card
 
 instance Countable (CardS p) Int where
     count = count . getCard
+
+instance ToJSON p => ToJSON (CardS p) where
+    toJSON (CardS card pile) =
+        object ["card" .= card, "pile" .= pile]
 
 data Hand = Hand1 | Hand2 | Hand3
             deriving (Show, Eq, Ord)
@@ -35,6 +41,12 @@ prev Hand3 = Hand2
 data Played = Table Hand
             | Won Hand Team
               deriving (Show, Eq, Ord)
+
+instance ToJSON Played where
+    toJSON (Table hand) =
+        object ["state" .= ("table" :: String), "played_by" .= show hand]
+    toJSON (Won hand team) =
+        object ["state" .= ("won" :: String), "played_by" .= show hand, "won_by" .= show team]
 
 data SkatP = SkatP
              deriving (Show, Eq, Ord)

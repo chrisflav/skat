@@ -1,12 +1,15 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE OverloadedStrings #-}
 
-module Card where
+module Skat.Card where
 
 import Data.List
+import Data.Aeson
 import System.Random (newStdGen)
-import Utils
 import Control.DeepSeq
+
+import Skat.Utils
 
 class Countable a b where
     count :: a -> b
@@ -19,7 +22,7 @@ data Type = Seven
           | Ten
           | Ace
           | Jack
-            deriving (Eq, Ord, Show, Enum)
+            deriving (Eq, Ord, Show, Enum, Read)
 
 instance Countable Type Int where
     count Ace   = 11
@@ -37,6 +40,16 @@ data Colour = Diamonds
 
 data Card = Card Type Colour
             deriving (Eq, Show, Ord)
+
+instance ToJSON Card where
+    toJSON (Card t c) =
+        object ["type" .= show t, "colour" .= show c]
+
+instance FromJSON Card where
+    parseJSON = withObject "Card" $ \v -> do
+        t <- v .: "type"
+        c <- v .: "colour"
+        return $ Card (read t) (read c)
 
 getColour :: Card -> Colour
 getColour (Card _ c) = c

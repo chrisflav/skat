@@ -1,12 +1,12 @@
-module AI.Human where
+module Skat.AI.Human where
 
 import Control.Monad.Trans (liftIO)
 
-import Player
-import Pile
-import Card
-import Utils
-import Render
+import Skat.Player
+import Skat.Pile
+import Skat.Card
+import Skat.Utils
+import Skat.Render
 
 data Human = Human { getTeam :: Team
                    , getHand :: Hand }

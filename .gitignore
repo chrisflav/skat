@@ -7,3 +7,7 @@
 *.o
 *.prof
 *.hp
+
+# ignore stack work files
+.stack-work/
+stack.yaml.lock
