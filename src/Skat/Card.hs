@@ -6,7 +6,7 @@ module Skat.Card where
 
 import Data.List
 import Data.Aeson
-import System.Random (newStdGen)
+import System.Random (newStdGen, StdGen)
 import Control.DeepSeq
 
 import Skat.Utils
@@ -122,6 +122,9 @@ shuffleCards :: IO [Card]
 shuffleCards = do
     gen <- newStdGen
     return $ shuffle gen allCards
+
+shuffleCardsWithGen :: StdGen -> [Card]
+shuffleCardsWithGen gen = shuffle gen allCards
 
 -- TESTING VARS
 
