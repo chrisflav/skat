@@ -32,12 +32,12 @@ cardDistr = Piles hands [] (map (putAt SkatP) skt)
             ++ map (putAt Hand3) hand3
           skt = [Card Nine Clubs, Card Queen Clubs]
 
-singleVsBots :: (Team -> Hand -> OnlineEnv) -> IO ()
-singleVsBots mkPlayer = do
+singleVsBots :: Communicator c => c -> IO ()
+singleVsBots comm = do
     --let gen = mkStdGen 123
     --    cards = shuffleCardsWithGen gen
     let ps = Players
-                (PL $ mkPlayer Team Hand1)
+                (PL $ OnlineEnv Team Hand1 comm)
                 (PL $ Stupid Team Hand2)
                 (PL $ mkAIEnv Single Hand3 10)
         env = SkatEnv cardDistr Nothing Spades ps
