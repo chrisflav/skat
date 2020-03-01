@@ -6,6 +6,7 @@ module Skat.AI.Online where
 
 import Control.Monad.Reader
 import Data.Aeson
+import Data.Maybe
 import qualified Data.ByteString.Lazy.Char8 as BS
 
 import Skat.Player
@@ -52,15 +53,16 @@ instance MonadPlayer m => MonadPlayer (Online a m) where
     turnColour = lift $ turnColour
     showSkat = lift . showSkat
 
-choose :: (Communicator c, MonadPlayer m) => [CardS Played] -> [Card] -> Online c m Card
-choose table hand = do
+choose :: HasCard a => (Communicator c, MonadPlayer m) => [CardS Played] -> [a] -> Online c m Card
+choose table hand' = do
+    let hand = map toCard hand'
     query (BS.unpack $ encode $ ChooseQuery hand table)
     r <- response
     case decode (BS.pack r) of
         Just (ChosenResponse card) -> do
             allowed <- P.isAllowed hand card
-            if card `elem` hand && allowed then return card else choose table hand
-        Nothing -> choose table hand
+            if card `elem` hand && allowed then return card else choose table hand'
+        Nothing -> choose table hand'
 
 cardPlayed :: (Communicator c, MonadPlayer m) => CardS Played -> Online c m ()
 cardPlayed card = query (BS.unpack $ encode $ CardPlayedQuery card)

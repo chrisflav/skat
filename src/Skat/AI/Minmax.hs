@@ -10,18 +10,20 @@ module Skat.AI.Minmax (
 ) where
 
 import Control.Monad.State
+import Control.Exception (assert)
 import Control.Monad.Fail
 import Data.Ord
 import Text.Read (readMaybe)
-import Data.List (minimumBy, maximumBy)
+import Data.List (maximumBy, sortBy)
 import Debug.Trace
 
 import qualified Skat as S
 import qualified Skat.Card as S
 import qualified Skat.Operations as S
 import qualified Skat.Pile as S
-import qualified Skat.Player as S
+import qualified Skat.Player as S hiding (trumpColour, turnColour)
 import qualified Skat.Render as S
+--import TestEnvs (env3, shuffledEnv2)
 
 debug :: Bool
 debug = False
@@ -34,15 +36,15 @@ class (Ord v, Eq v) => Value v where
 class Player p where
     maxing :: p -> Bool
 
-class (Monad m, Value v, Player p, Eq t) => MonadGame t v p m | m -> t, m -> p, m -> v where
+class (Traversable l, Monad m, Value v, Player p, Eq t) => MonadGame t l v p m | m -> t, m -> p, m -> v, m -> l where
     currentPlayer :: m p
-    turns :: m [t]
+    turns :: m (l t)
     play :: t -> m ()
     simulate :: t -> m a -> m a
     evaluate :: m v
     over :: m Bool
 
-class (MonadIO m, Show t, Show v, Show p, MonadGame t v p m) => PlayableGame t v p m | m -> t, m -> p, m -> v where
+class (MonadIO m, Show t, Show v, Show p, MonadGame t l v p m) => PlayableGame t l v p m | m -> t, m -> p, m -> v where
     showTurns :: m ()
     showBoard :: m ()
     askTurn :: m (Maybe t)
@@ -59,25 +61,50 @@ instance Value Int where
     win = 120
     loss = -120
 
-instance MonadGame S.Card Int S.PL S.Skat where
+instance MonadGame (S.CardS S.Owner) [] Int S.PL S.Skat where
     currentPlayer = do
         hand <- gets S.currentHand
         pls <- gets S.players
-        return $ S.player pls hand
+        return $! S.player pls hand
     turns = S.allowedCards
+        --player <- currentPlayer
+        --trCol <- gets S.trumpColour
+        --return $! if maxing player
+        --    then sortBy (optimalTeam trCol) cards
+        --    else sortBy (optimalSingle trCol) cards
     play = S.play_
     simulate card action = do
+        --oldCurrent <- gets S.currentHand
+        --oldTurnCol <- gets S.turnColour
         backup <- get
         play card
+        --oldWinner <- currentPlayer
         res <- action
+        --S.undo_ card oldCurrent oldTurnCol (S.team oldWinner)
         put backup
-        return res
-    over = ((==0) . length) <$> S.allowedCards
+        return $! res
+    over = ((==0) . length) <$!> S.allowedCards
     evaluate = do
         player <- currentPlayer
         piles <- gets S.piles
         let (sgl, tm) = S.count piles
-        return $ (if maxing player then tm - sgl else sgl - tm)
+        return $! (if maxing player then tm - sgl else sgl - tm)
+
+potentialByType :: S.Type -> Int
+potentialByType S.Ace = 11
+potentialByType S.Jack = 10
+potentialByType S.Ten = 4
+potentialByType S.Seven = 7
+potentialByType S.Eight = 7
+potentialByType S.Nine = 7
+potentialByType S.Queen = 5
+potentialByType S.King = 5
+
+optimalSingle :: S.Colour -> S.Card -> S.Card -> Ordering
+optimalSingle trCol (S.Card t1 _) (S.Card t2 _) = (comparing potentialByType) t2 t1
+
+optimalTeam :: S.Colour -> S.Card -> S.Card -> Ordering
+optimalTeam trCol (S.Card t1 _) (S.Card t2 _) = (comparing potentialByType) t2 t1
 
 -- TIC TAC TOE implementation
 
@@ -106,7 +133,7 @@ data GameState = GameState { getBoard :: [TicTacToe]
 instance Player Bool where
     maxing = id
 
-instance Monad m => MonadGame Int WinLossTie Bool (StateT GameState m) where
+instance Monad m => MonadGame Int [] WinLossTie Bool (StateT GameState m) where
     currentPlayer = gets getCurrent
     turns = do
         board <- gets getBoard
@@ -123,7 +150,7 @@ instance Monad m => MonadGame Int WinLossTie Bool (StateT GameState m) where
         play turn
         res <- action
         put backup
-        return res
+        return $! res
     evaluate = do
         board <- gets getBoard
         current <- currentPlayer
@@ -162,45 +189,37 @@ updateAt :: Int -> [a] -> a -> [a]
 updateAt n xs y = map f $ zip [0..] xs
     where f (i, x) = if i == n then y else x
 
-minmax :: (MonadIO m, Show v, Show t, Show p, Value v, Eq t, Player p, MonadGame t v p m)
+minmax :: (MonadIO m, Show v, Show t, Show p, Value v, Eq t, Player p, MonadGame t l v p m)
        => Int
        -> t
        -> v
        -> v
        -> m (t, v)
-minmax depth turn alpha beta = (flip evalStateT) (alpha, beta) $ do
+minmax depth turn_ alpha beta = (flip evalStateT) (alpha, beta) $ do
     gameOver <- lift over
     -- if last step or game is over then evaluate situation
-    if depth == 0 || gameOver then do
-        val <- lift evaluate
-        when debug $ liftIO $ putStrLn $ "evaluation: " ++ show val
-        return (turn, val)
+    if depth == 0 || gameOver then (turn_,) <$> lift evaluate
     else do
-        when debug $ liftIO $ putStrLn $ "depth " ++ show depth
         -- generate a list of possible turns
         currentlyMaxing <- maxing <$> lift currentPlayer
         availableTurns <- lift turns
         (alpha, beta) <- get
         -- try every turn, StateT wraps current best turn and current max value
-        (flip execStateT) (undefined, alpha) $ forM_ availableTurns $ \turn -> do
+        (flip execStateT) (turn_, alpha) $ forM_ availableTurns $ \turn -> do
             currentMax <- gets snd
-            when debug $ liftIO $ putStrLn $ "simulating " ++ show turn ++ " with max " ++ show currentMax
-                ++ " and beta " ++ show beta
-            --when (currentMax >= beta && debug) $ liftIO $ putStrLn "beta cutoff"
             -- beta cutoff
             unless (currentMax >= beta) $ do
-            --unless False $ do
-                value <- lift $ lift $ simulate turn $ step currentlyMaxing beta currentMax
-                when debug $ liftIO $ putStrLn $ "value " ++ show value
+                value <- lift $! lift $! simulate turn $! do
+                    nextMaxing <- maxing <$!> currentPlayer
+                    if nextMaxing /= currentlyMaxing
+                        then (invert . snd) <$!> minmax (depth-1) turn (invert beta) (invert currentMax)
+                        else snd <$!> minmax (depth-1) turn currentMax beta
                 when (value > currentMax) (put (turn, value))
-  where step currentlyMaxing beta currentMax = do
-            nextMaxing <- maxing <$> currentPlayer
-            if nextMaxing /= currentlyMaxing
-                then (invert . snd) <$> minmax (depth-1) turn (invert beta) (invert currentMax)
-                else snd <$> minmax (depth-1) turn currentMax beta
 
-choose :: (MonadIO m, Show v, Show t, Show p, Value v, Eq t, Player p, MonadGame t v p m) => m t
-choose = fst <$> minmax 10 undefined loss win
+choose :: (MonadIO m, Show v, Show t, Show p, Value v, Eq t, Player p, MonadGame t l v p m)
+       => Int
+       -> m t
+choose depth = fst <$> minmax depth (error "choose") loss win
 
 emptyBoard :: [TicTacToe]
 emptyBoard = [Toe, Toe, Toe, Toe, Toe, Toe, Toe, Toe, Toe]
@@ -223,7 +242,7 @@ printOptions opts = print9x9 pr
             | n `elem` opts = putStr (show n) >> putStr " "
             | otherwise     = putStr "  "
 
-instance MonadIO m => PlayableGame Int WinLossTie Bool (StateT GameState m) where
+instance MonadIO m => PlayableGame Int [] WinLossTie Bool (StateT GameState m) where
     showBoard = do
         board <- gets getBoard
         liftIO $ printBoard board
@@ -239,7 +258,7 @@ instance MonadIO m => PlayableGame Int WinLossTie Bool (StateT GameState m) wher
     askTurn = readMaybe <$> liftIO getLine
     showTurn _ = return ()
 
-instance PlayableGame S.Card Int S.PL S.Skat where
+instance PlayableGame (S.CardS S.Owner) [] Int S.PL S.Skat where
     showBoard = do
         liftIO $ putStrLn ""
         table <- S.getp S.tableCards
@@ -249,7 +268,7 @@ instance PlayableGame S.Card Int S.PL S.Skat where
         cards <- turns
         player <- currentPlayer
         liftIO $ print player
-        liftIO $ S.render (S.sortRender cards)
+        liftIO $ S.render cards
     winner = do
         piles <- gets S.piles
         pls <- gets S.players
@@ -259,7 +278,7 @@ instance PlayableGame S.Card Int S.PL S.Skat where
         return $ Just $ head winners
     askTurn = do
         cards <- turns
-        let sorted = S.sortRender cards
+        let sorted = cards
         input <- liftIO getLine
         case readMaybe input of
             Just n -> if n >= 0 && n < length sorted then return $ Just (sorted !! n)
@@ -269,19 +288,20 @@ instance PlayableGame S.Card Int S.PL S.Skat where
         player <- currentPlayer
         liftIO $ putStrLn $ show player ++ " plays " ++ show card
 
-playCLI :: (MonadFail m, Read t, PlayableGame t v p m) => m ()
+playCLI :: (MonadFail m, Read t, PlayableGame t l v p m) => m ()
 playCLI = do
     gameOver <- over
     if gameOver
         then announceWinner
         else do
-            showBoard
+            when debug showBoard
             current <- currentPlayer
-            turn <- if not (maxing current) then readTurn else choose
-            showTurn turn
+            turn <- choose 10
+            when debug $ showTurn turn
             play turn
             playCLI
    where
+      readTurn :: (MonadFail m, Read t, PlayableGame t l v p m) => m t
       readTurn = do
         options <- turns
         showTurns

@@ -1,15 +1,22 @@
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Skat.Card where
 
 import Data.List
+import Data.Foldable (Foldable)
+import qualified Data.Foldable as F
+import qualified Data.Set as S
 import Data.Aeson
 import System.Random (newStdGen, StdGen)
 import Control.DeepSeq
 
 import Skat.Utils
+
+class HasCard c where
+    toCard :: c -> Card
 
 class Countable a b where
     count :: a -> b
@@ -41,6 +48,15 @@ data Colour = Diamonds
 data Card = Card Type Colour
             deriving (Eq, Show, Ord, Read)
 
+getType :: Card -> Type
+getType (Card t _) = t
+
+getColour :: Card -> Colour
+getColour (Card _ c) = c
+
+instance HasCard Card where
+    toCard = id
+
 instance ToJSON Card where
     toJSON (Card t c) =
         object ["type" .= show t, "colour" .= show c]
@@ -51,11 +67,8 @@ instance FromJSON Card where
         c <- v .: "colour"
         return $ Card (read t) (read c)
 
-getColour :: Card -> Colour
-getColour (Card _ c) = c
-
-getID :: Card -> Int
-getID (Card t _) = case t of
+getID :: HasCard c => c -> Int
+getID card = let t = getType $ toCard card in case t of
     Seven -> 0
     Eight -> 0
     Nine -> 0
@@ -65,11 +78,22 @@ getID (Card t _) = case t of
     Ace -> 16
     Jack -> 32
 
+instance Enum Card where
+    fromEnum (Card tp col) = fromEnum col * 8 + fromEnum tp
+    toEnum n = Card tp col
+        where col = toEnum (n `div` 8)
+              tp = toEnum (n `mod` 8)
+
 instance Countable Card Int where
     count (Card t _) = count t
 
-instance Countable [Card] Int where
-    count = sum . map count
+instance Foldable t => Countable (t Card) Int where
+    count = foldl' f 0
+        where f acc c = count c + acc
+
+instance Countable (S.Set Card) Int where
+    count = S.foldl' f 0
+        where f acc card = count card + acc
 
 instance NFData Card where
     rnf (Card t c) = t `seq` c `seq` ()
@@ -78,22 +102,21 @@ equals :: Colour -> Maybe Colour -> Bool
 equals col (Just x) = col == x
 equals col Nothing = True
 
-isTrump :: Colour -> Card -> Bool
-isTrump trumpCol (Card tp col)
-    | tp == Jack = True
-    | otherwise = col == trumpCol
+isTrump :: HasCard c => Colour -> c -> Bool
+isTrump trumpCol crd
+    | getType (toCard crd) == Jack = True
+    | otherwise = getColour (toCard crd) == trumpCol
 
-effectiveColour :: Colour -> Card -> Colour
-effectiveColour trumpCol card@(Card _ col) =
-    if trump then trumpCol else col
-  where trump = isTrump trumpCol card
+effectiveColour :: HasCard c => Colour -> c -> Colour
+effectiveColour trumpCol crd = if trump then trumpCol else getColour (toCard crd)
+  where trump = isTrump trumpCol crd
 
-isAllowed :: Colour -> Maybe Colour -> [Card] -> Card -> Bool
-isAllowed trumpCol turnCol cs card =
+isAllowed :: (Foldable t, HasCard c1, HasCard c2) => Colour -> Maybe Colour -> t c1 -> c2 -> Bool
+isAllowed trumpCol turnCol cs crd =
     if col `equals` turnCol
         then True
-        else not $ any (\ca -> effectiveColour trumpCol ca `equals` turnCol && ca /= card) cs
-  where col = effectiveColour trumpCol card
+        else not $ F.any (\ca -> effectiveColour trumpCol ca `equals` turnCol && toCard ca /= toCard crd) cs
+  where col = effectiveColour trumpCol (toCard crd)
 
 compareCards :: Colour
              -> Maybe Colour
@@ -112,11 +135,13 @@ compareCards trumpCol turnCol c1@(Card tp1 col1) c2@(Card tp2 col2) =
   where trp1 = isTrump trumpCol c1
         trp2 = isTrump trumpCol c2
 
-sortCards :: Colour -> Maybe Colour -> [Card] -> [Card]
-sortCards trumpCol turnCol cs = sortBy (compareCards trumpCol turnCol) cs
+sortCards :: HasCard c => Colour -> Maybe Colour -> [c] -> [c]
+sortCards trumpCol turnCol cs = sortBy f cs
+    where f c1 c2 = compareCards trumpCol turnCol (toCard c1) (toCard c2)
 
-highestCard :: Colour -> Maybe Colour -> [Card] -> Card
-highestCard trumpCol turnCol cs = maximumBy (compareCards trumpCol turnCol) cs
+highestCard :: HasCard c => Colour -> Maybe Colour -> [c] -> c
+highestCard trumpCol turnCol cs = maximumBy f cs
+    where f c1 c2 = compareCards trumpCol turnCol (toCard c1) (toCard c2)
 
 shuffleCards :: IO [Card]
 shuffleCards = do

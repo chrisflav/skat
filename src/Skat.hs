@@ -7,6 +7,7 @@ module Skat where
 import Control.Monad.State
 import Control.Monad.Reader
 import Data.List
+import Data.Vector (Vector)
 
 import Skat.Card
 import Skat.Pile
@@ -52,13 +53,10 @@ setCurrentHand hand sk = sk { currentHand = hand }
 mkSkatEnv :: Piles -> Maybe Colour -> Colour -> Players -> Hand -> SkatEnv
 mkSkatEnv = SkatEnv
 
-allowedCards :: Skat [Card]
+allowedCards :: Skat [CardS Owner]
 allowedCards = do
     curHand <- gets currentHand
     pls <- gets players
     turnCol <- gets turnColour
     trumpCol <- gets trumpColour
-    ps <- gets piles
-    let p = P.player pls curHand
-        cards = handCards curHand ps
-    return $ filter (isAllowed trumpCol turnCol cards) cards
+    getp $ allowed curHand trumpCol turnCol

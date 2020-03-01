@@ -19,7 +19,12 @@ import Skat.AI.Rulebased
 import Skat.AI.Minmax (playCLI)
 
 main :: IO ()
-main = testAI 10
+main = testMinmax 10
+
+testMinmax :: Int -> IO ()
+testMinmax n = do
+    let acs = repeat playSkat
+    sequence_ (take n acs)
 
 testAI :: Int -> IO ()
 testAI n = do
@@ -71,14 +76,11 @@ shuffledEnv2 = do
     return $ SkatEnv (distribute cards) Nothing Spades pls2 Hand1
 
 env2 :: SkatEnv
-env2 = SkatEnv piles Nothing Spades playersExamp Hand1
-    where hand1 = [Card Seven Clubs, Card King Clubs, Card Ace Clubs, Card Queen Diamonds]
-          hand2 = [Card Seven Hearts, Card King Hearts, Card Ace Hearts, Card Queen Spades]
+env2 = SkatEnv piles Nothing Hearts playersExamp Hand2
+    where hand1 = [Card Eight Hearts, Card Queen Hearts, Card Ace Clubs, Card Queen Diamonds]
+          hand2 = [Card Seven Hearts, Card King Hearts, Card Ten Hearts, Card Queen Spades]
           hand3 = [Card Seven Spades, Card King Spades, Card Ace Spades, Card Queen Clubs]
-          h1 = map (putAt Hand1) hand1
-          h2 = map (putAt Hand2) hand2
-          h3 = map (putAt Hand3) hand3
-          piles = Piles (h1 ++ h2 ++ h3) [] []
+          piles = emptyPiles hand1 hand2 hand3 []
 
 env3 :: SkatEnv
 env3 = SkatEnv piles Nothing Diamonds pls2 Hand3
@@ -91,11 +93,7 @@ env3 = SkatEnv piles Nothing Diamonds pls2 Hand3
           hand3 = [ Card Jack Hearts, Card Jack Spades, Card Ten Spades, Card Ace Spades, Card Eight Diamonds
                   , Card Queen Diamonds, Card Ten Diamonds, Card Ten Hearts, Card Queen Hearts, Card King Hearts ]
           skat = [ Card Queen Clubs, Card Queen Spades]
-          h1 = map (putAt Hand1) hand1
-          h2 = map (putAt Hand2) hand2
-          h3 = map (putAt Hand3) hand3
-          skt = map (putAt SkatP) skat
-          piles = Piles (h1 ++ h2 ++ h3) [] skt
+          piles = emptyPiles hand1 hand2 hand3 skat
 
 runWebSocketServer :: IO ()
 runWebSocketServer = do
@@ -110,5 +108,4 @@ application pending = do
         putStrLn $ BS.unpack msg
 
 playSkat :: IO ()
-playSkat = do
-    void $ (flip runStateT) env3 playCLI
+playSkat = void $ (flip runStateT) env3 playCLI
