@@ -4,7 +4,7 @@ cabal-version: 1.12
 --
 -- see: https://github.com/sol/hpack
 --
--- hash: 3f130a9bf454b63893b6f1958214229a75ad6916b19eb7bb6797a19f0f14dd3e
+-- hash: 895218d6f377b3f153114174aa1ff9de34b3afa1b38042608421753054da7e2c
 
 name:           skat
 version:        0.1.0.1
@@ -34,6 +34,7 @@ library
       Skat.AI.Rulebased
       Skat.AI.Server
       Skat.AI.Stupid
+      Skat.Bidding
       Skat.Card
       Skat.Matches
       Skat.Operations
