@@ -5,6 +5,7 @@
 module Skat.AI.Online where
 
 import Control.Monad.Reader
+import Control.Concurrent.Chan
 import Data.Aeson
 import Data.Maybe
 import qualified Data.ByteString.Lazy.Char8 as BS
@@ -18,6 +19,10 @@ import Skat.Render
 class Communicator a where
     send :: a -> String -> IO ()
     receive :: a -> IO String
+
+instance Communicator (Chan String) where
+    send = writeChan
+    receive = readChan
 
 class Monad m => MonadClient m where
     query :: String -> m ()

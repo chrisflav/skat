@@ -62,7 +62,8 @@ data Owner = P Hand | S
              deriving (Show, Eq, Ord, Read)
 
 instance ToJSON Owner where
-    toJSON _ = undefined -- TODO: fix
+    toJSON (P hand) = object ["owner" .= show hand]
+    toJSON S        = object ["owner" .= ("skat" :: String) ]
 
 type Played = Owner -- TODO: remove
 
