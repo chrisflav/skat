@@ -4,7 +4,7 @@ cabal-version: 1.12
 --
 -- see: https://github.com/sol/hpack
 --
--- hash: 895218d6f377b3f153114174aa1ff9de34b3afa1b38042608421753054da7e2c
+-- hash: 0b9b42e767fdfcdc821bfc31f5c002e1f6752ba6af032ff402339ef667f60209
 
 name:           skat
 version:        0.1.0.1
@@ -41,6 +41,7 @@ library
       Skat.Pile
       Skat.Player
       Skat.Player.Utils
+      Skat.Preperation
       Skat.Render
       Skat.Utils
       Skat.WebSocketServer
