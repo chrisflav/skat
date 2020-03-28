@@ -1,6 +1,10 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 module Skat.Bidding (
     biddingScore, Game(..), Modifier(..)
 ) where
+
+import Data.Aeson hiding (Null)
 
 import Skat.Card
 import Data.List (sortOn)
@@ -15,6 +19,22 @@ data Game = Colour Colour Modifier
           | NullOuvertHand
             deriving (Show, Eq)
 
+instance FromJSON Game where
+    parseJSON = withObject "Game" $ \v -> do
+        gamekind <- v .: "game"
+        case (gamekind :: String) of
+            "colour" -> do
+                col <- v .: "colour"
+                mod <- v .: "modifier"
+                return $ Colour (read col) mod
+            "grand" -> do
+                mod <- v .: "modifier"
+                return $ Grand mod
+            "null" -> return Null
+            "nullhand" -> return NullHand
+            "nullouvert" -> return NullOuvert
+            "nullouverthand" -> return NullOuvertHand
+
 -- | modifiers for grand and colour games
 data Modifier = Einfach
               | Schneider
@@ -27,6 +47,19 @@ data Modifier = Einfach
               | HandSchwarzAngesagt
               | Ouvert
                 deriving (Show, Eq)
+
+instance FromJSON Modifier where
+    parseJSON = withObject "Modifier" $ \v -> do
+        hnd <- v .: "hand"
+        if read hnd then do
+            schneider <- v .: "schneider"
+            schwarz <- v .: "schwarz"
+            ouvert <- v .: "ouvert"
+            case (schneider, schwarz, ouvert) of
+                (_, _, True) -> return Ouvert
+                (True, False, _) -> return HandSchneiderAngesagt
+                (_, True, _) -> return HandSchwarzAngesagt
+        else return Einfach
 
 -- | calculate the value of a game with given cards
 biddingScore :: HasCard c => Game -> [c] -> Int
