@@ -9,6 +9,7 @@ import Data.Aeson hiding (Null)
 import Skat.Card
 import Data.List (sortOn)
 import Data.Ord (Down(..))
+import Control.Monad
 
 -- | different game types
 data Game = Colour Colour Modifier
@@ -34,6 +35,7 @@ instance FromJSON Game where
             "nullhand" -> return NullHand
             "nullouvert" -> return NullOuvert
             "nullouverthand" -> return NullOuvertHand
+            _ -> mzero
 
 -- | modifiers for grand and colour games
 data Modifier = Einfach
@@ -51,14 +53,15 @@ data Modifier = Einfach
 instance FromJSON Modifier where
     parseJSON = withObject "Modifier" $ \v -> do
         hnd <- v .: "hand"
-        if read hnd then do
-            schneider <- v .: "schneider"
-            schwarz <- v .: "schwarz"
-            ouvert <- v .: "ouvert"
+        if hnd then do
+            schneider <- v .:? "schneider" .!= False
+            schwarz <- v .:? "schwarz" .!= False
+            ouvert <- v .:? "ouvert" .!= False
             case (schneider, schwarz, ouvert) of
                 (_, _, True) -> return Ouvert
                 (True, False, _) -> return HandSchneiderAngesagt
                 (_, True, _) -> return HandSchwarzAngesagt
+                _ -> return Hand
         else return Einfach
 
 -- | calculate the value of a game with given cards

@@ -145,6 +145,7 @@ newtype ChosenResponse = ChosenResponse Card
 newtype BidResponse = BidResponse Int
 newtype YesNo = YesNo Bool
 newtype GameResponse = GameResponse Game
+                       deriving Show
 newtype ChosenCards = ChosenCards [Card]
      
 instance ToJSON Query where
