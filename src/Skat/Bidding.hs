@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module Skat.Bidding (
-    biddingScore, Game(..), Modifier(..)
+    biddingScore, Game(..), Modifier(..), isHand
 ) where
 
 import Data.Aeson hiding (Null)
@@ -63,6 +63,12 @@ instance FromJSON Modifier where
                 (_, True, _) -> return HandSchwarzAngesagt
                 _ -> return Hand
         else return Einfach
+
+isHand :: Modifier -> Bool
+isHand Einfach   = False
+isHand Schneider = False
+isHand Schwarz   = False
+isHand _         = True
 
 -- | calculate the value of a game with given cards
 biddingScore :: HasCard c => Game -> [c] -> Int
