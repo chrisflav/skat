@@ -13,7 +13,7 @@ import Skat
 import Skat.Card
 import Skat.Pile
 import Skat.Player (chooseCard, Players(..), Player(..), PL(..),
-    updatePlayer, playersToList, player, MonadPlayer)
+    updatePlayer, playersToList, player, MonadPlayer, getSinglePlayer)
 import Skat.Utils (shuffle)
 
 compareRender :: Card -> Card -> Ordering
@@ -113,7 +113,8 @@ publishGameResults res = do
     pls <- gets players
     mapM_ (\p -> onGameResults p res) (playersToList pls)
 
-publishGameStart :: Hand -> Skat ()
-publishGameStart sglPlayer = do
+publishGameStart :: Skat ()
+publishGameStart = do
     pls <- gets players
+    let sglPlayer = getSinglePlayer pls
     mapM_ (\p -> onGameStart p sglPlayer) (playersToList pls)
