@@ -10,13 +10,14 @@ import Data.List
 import Data.Vector (Vector)
 
 import Skat.Card
+import Skat.Bidding
 import Skat.Pile
 import Skat.Player (Players)
 import qualified Skat.Player as P
 
 data SkatEnv = SkatEnv { piles :: Piles
-                       , turnColour :: Maybe Colour
-                       , trumpColour :: Colour
+                       , turnColour :: Maybe TurnColour
+                       , game :: Game
                        , players :: Players
                        , currentHand :: Hand }
                deriving Show
@@ -24,7 +25,7 @@ data SkatEnv = SkatEnv { piles :: Piles
 type Skat = StateT SkatEnv IO
 
 instance P.MonadPlayer Skat where
-    trumpColour = gets trumpColour
+    trump = gets $ getTrump . game
     turnColour = gets turnColour
     showSkat p = case P.team p of
         Single -> fmap (Just . skatCards) $ gets piles
@@ -44,19 +45,19 @@ modifyPlayers :: (Players -> Players) -> Skat ()
 modifyPlayers f = modify g
     where g env@(SkatEnv {players}) = env { players = f players }
 
-setTurnColour :: Maybe Colour -> SkatEnv -> SkatEnv
+setTurnColour :: Maybe TurnColour -> SkatEnv -> SkatEnv
 setTurnColour col sk = sk { turnColour = col }
 
 setCurrentHand :: Hand -> SkatEnv -> SkatEnv
 setCurrentHand hand sk = sk { currentHand = hand }
 
-mkSkatEnv :: Piles -> Maybe Colour -> Colour -> Players -> Hand -> SkatEnv
+mkSkatEnv :: Piles -> Maybe TurnColour -> Game -> Players -> Hand -> SkatEnv
 mkSkatEnv = SkatEnv
 
 allowedCards :: Skat [CardS Owner]
 allowedCards = do
     curHand <- gets currentHand
     pls <- gets players
-    turnCol <- gets turnColour
-    trumpCol <- gets trumpColour
+    turnCol <- P.turnColour
+    trumpCol <- P.trump
     getp $ allowed curHand trumpCol turnCol

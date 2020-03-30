@@ -6,7 +6,7 @@ module Skat.AI.Online where
 
 import Control.Monad.Reader
 import Control.Concurrent.Chan
-import Data.Aeson
+import Data.Aeson hiding (Result)
 import Data.Maybe
 import qualified Data.ByteString.Lazy.Char8 as BS
 
@@ -49,8 +49,6 @@ instance Communicator c => Player (OnlineEnv c) where
     hand = getHand
     chooseCard p table _ hand = runReaderT (choose table hand) p >>= \c -> return (c, p)
     onCardPlayed p c = runReaderT (cardPlayed c) p >> return p
-    onGameResults p res = runReaderT (onResults res) p
-    onGameStart p singlePlayer = runReaderT (onStartOnline singlePlayer) p
 
 instance Communicator c => Bidder (PrepOnline c) where
     hand = prepHand
@@ -87,8 +85,12 @@ instance Communicator c => Bidder (PrepOnline c) where
             Nothing -> askSkat p bid cards
     toPlayer p tm = PL $ OnlineEnv tm (prepHand p) (prepConnection p)
     onStart p = do
-        let cards = prepCards p
+        let cards = sortRender Jacks $ prepCards p
         liftIO $ send (prepConnection p) (BS.unpack $ encode $ CardsQuery cards)
+    onResult p res =
+        liftIO $ send (prepConnection p) (BS.unpack $ encode $ GameResultsQuery res)
+    onGame p game sglPlayer = do
+        liftIO $ send (prepConnection p) (BS.unpack $ encode $ GameStartQuery game sglPlayer)
 
 type Online a m = ReaderT (OnlineEnv a) m
 
@@ -101,13 +103,13 @@ instance (Communicator c, MonadIO m) => MonadClient (Online c m) where
         liftIO $ receive conn
 
 instance MonadPlayer m => MonadPlayer (Online a m) where
-    trumpColour = lift $ trumpColour
+    trump = lift $ trump
     turnColour = lift $ turnColour
     showSkat = lift . showSkat
 
 choose :: HasCard a => (Communicator c, MonadPlayer m) => [CardS Played] -> [a] -> Online c m Card
 choose table hand' = do
-    let hand = map toCard hand'
+    let hand = sortRender Jacks $ map toCard hand'
     query (BS.unpack $ encode $ ChooseQuery hand table)
     r <- response
     case decode (BS.pack r) of
@@ -119,21 +121,12 @@ choose table hand' = do
 cardPlayed :: (Communicator c, MonadPlayer m) => CardS Played -> Online c m ()
 cardPlayed card = query (BS.unpack $ encode $ CardPlayedQuery card)
 
-onResults :: (Communicator c, MonadIO m) => (Int, Int) -> Online c m ()
-onResults (sgl, tm) = query (BS.unpack $ encode $ GameResultsQuery sgl tm)
-
-onStartOnline :: (Communicator c, MonadPlayer m) => Hand -> Online c m ()
-onStartOnline singlePlayer = do
-    trCol <- trumpColour
-    ownHand <- asks getHand
-    query (BS.unpack $ encode $ GameStartQuery trCol ownHand singlePlayer)
-
 -- | QUERIES AND RESPONSES
     
 data Query = ChooseQuery [Card] [CardS Played]
            | CardPlayedQuery (CardS Played)
-           | GameResultsQuery Int Int
-           | GameStartQuery Colour Hand Hand
+           | GameResultsQuery Result
+           | GameStartQuery Game Hand
            | BidQuery Hand Bid
            | BidResponseQuery Hand Bid
            | AskGameQuery Bid
@@ -153,15 +146,16 @@ instance ToJSON Query where
         object ["query" .= ("choose_card" :: String), "hand" .= hand, "table" .= table]
     toJSON (CardPlayedQuery card) =
         object ["query" .= ("card_played" :: String), "card" .= card]
-    toJSON (GameResultsQuery sgl tm) =
-        object ["query" .= ("results" :: String), "single" .= sgl, "team" .= tm]
-    toJSON (GameStartQuery trumps handNo sglPlayer) =
-        object ["query" .= ("start_game" :: String), "trumps" .= show trumps,
-                "hand" .= toInt handNo, "single" .= toInt sglPlayer ]
+    toJSON (GameResultsQuery result) =
+        object ["query" .= ("results" :: String), "result" .= result]
+    toJSON (GameStartQuery game sglPlayer) =
+        object [ "query" .= ("start_game" :: String)
+               , "game" .= game
+               , "single" .= toInt sglPlayer ]
     toJSON (BidQuery hand bid) =
         object ["query" .= ("bid" :: String), "whom" .= show hand, "current" .= bid]
     toJSON (BidResponseQuery hand bid) =
-        object ["query" .= ("bid_response" :: String), "from" .= show hand ]
+        object ["query" .= ("bid_response" :: String), "from" .= show hand, "bid" .= bid ]
     toJSON (AskHandQuery) =
         object ["query" .= ("play_hand" :: String)]
     toJSON (AskSkatQuery cards bid) =

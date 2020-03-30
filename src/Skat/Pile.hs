@@ -153,12 +153,12 @@ handCards Hand1 = _hand1
 handCards Hand2 = _hand2
 handCards Hand3 = _hand3
 
-allowed :: Hand -> Colour -> Maybe Colour -> Piles -> [CardS Owner]
-allowed hand trCol turnCol ps
+allowed :: Hand -> Trump -> Maybe TurnColour -> Piles -> [CardS Owner]
+allowed hand trump turnCol ps
         | null sameColour = cards
         | otherwise = sameColour
     where cards = handCards hand ps
-          sameColour = filter (\ca -> effectiveColour trCol ca `equals` turnCol) cards
+          sameColour = filter (\ca -> effectiveColour trump ca `equals` turnCol) cards
 
 skatCards :: Piles -> [Card]
 skatCards = map getCard . _skat

@@ -4,6 +4,7 @@ import Skat.Player
 import Skat.Pile
 import Skat.Card
 import Skat.Preperation
+import Skat.Bidding
 
 data Stupid = Stupid { getTeam :: Team
                      , getHand :: Hand }
@@ -13,7 +14,7 @@ instance Player Stupid where
     team = getTeam
     hand = getHand
     chooseCard p _ _ hand = do
-        trumpCol <- trumpColour
+        trumpCol <- trump
         turnCol <- turnColour
         let possible = filter (isAllowed trumpCol turnCol hand) hand
         return (toCard $ head possible, p)
@@ -24,10 +25,10 @@ newtype NoBidder = NoBidder Hand
 -- | no bidding from that player
 instance Bidder NoBidder where
     hand (NoBidder h) = h
-    askBid _ _ _ = return Nothing
-    askResponse _ _ _ = return False
-    askGame _ _ = undefined -- never called
-    askHand _ _ = return False -- never called
+    askBid _ _ bid = return $ Just 20
+    askResponse _ _ bid = if bid < 24 then return True else return False
+    askGame _ _ = return $ Grand Hand
+    askHand _ _ = return True
     askSkat _ _ _ = undefined -- never called
     toPlayer (NoBidder h) team = PL $ Stupid team h
     onStart _ = return ()

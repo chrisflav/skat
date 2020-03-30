@@ -16,7 +16,7 @@ instance Player Human where
     team = getTeam
     hand = getHand
     chooseCard p table _ hand = do
-        trumpCol <- trumpColour
+        trumpCol <- trump
         turnCol <- turnColour
         let possible = filter (isAllowed trumpCol turnCol hand) hand
         c <- liftIO $ askIO (map getCard table) (map toCard possible) (map toCard hand)

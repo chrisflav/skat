@@ -1,6 +1,6 @@
 module Skat.Operations (
-    turn, turnGeneric, play, playOpen, publishGameResults,
-    publishGameStart, play_, sortRender, undo_
+    turn, turnGeneric, play, playOpen,
+    play_, sortRender, undo_
 ) where
 
 import Control.Monad.State
@@ -13,21 +13,13 @@ import Skat
 import Skat.Card
 import Skat.Pile
 import Skat.Player (chooseCard, Players(..), Player(..), PL(..),
-    updatePlayer, playersToList, player, MonadPlayer, getSinglePlayer)
+    updatePlayer, playersToList, player, MonadPlayer, getSinglePlayer, trump)
 import Skat.Utils (shuffle)
-
-compareRender :: Card -> Card -> Ordering
-compareRender (Card t1 c1) (Card t2 c2) = case compare c1 c2 of
-    EQ -> compare t1 t2
-    v  -> v
-
-sortRender :: [Card] -> [Card]
-sortRender = sortBy compareRender
 
 play_ :: HasCard c => c -> Skat ()
 play_ card = do
     hand <- gets currentHand
-    trCol <- gets trumpColour
+    trCol <- trump
     modifyp $ playCard hand card
     table <- getp tableCards
     case length table of
@@ -36,7 +28,7 @@ play_ card = do
         3 -> evaluateTable >>= modify . setCurrentHand
         _ -> modify (setCurrentHand $ next hand)
 
-undo_ :: HasCard c => c -> Hand -> Maybe Colour -> Team -> Skat ()
+undo_ :: HasCard c => c -> Hand -> Maybe TurnColour -> Team -> Skat ()
 undo_ card oldCurrent oldTurnCol oldWinner = do
     modify $ setCurrentHand oldCurrent
     modify $ setTurnColour oldTurnCol
@@ -51,7 +43,7 @@ turnGeneric playFunc depth = do
     ps <- gets players
     let p = player ps n
     over <- getp $ handEmpty n
-    trCol <- gets trumpColour
+    trCol <- trump
     case length table of
         0 -> playFunc p >> modify (setCurrentHand $ next n) >> turnGeneric playFunc depth
         1 -> do
@@ -72,7 +64,7 @@ turn = turnGeneric play 10
 
 evaluateTable :: Skat Hand
 evaluateTable = do
-    trumpCol <- gets trumpColour
+    trumpCol <- trump
     turnCol <- gets turnColour
     table <- getp tableCards
     ps <- gets players
@@ -89,7 +81,7 @@ play :: (Show p, Player p) => p -> Skat Card
 play p = do
     table <- getp tableCards
     turnCol <- gets turnColour
-    trump <- gets trumpColour
+    trump <- trump
     cards <- getp $ handCards (hand p)
     fallen <- getp played
     (card, p') <- chooseCard p table fallen cards
@@ -107,14 +99,3 @@ playOpen p = do
     card <- chooseCardOpen p
     modifyp $ playCard (hand p) card
     return card
-
-publishGameResults :: (Int, Int) -> Skat ()
-publishGameResults res = do
-    pls <- gets players
-    mapM_ (\p -> onGameResults p res) (playersToList pls)
-
-publishGameStart :: Skat ()
-publishGameStart = do
-    pls <- gets players
-    let sglPlayer = getSinglePlayer pls
-    mapM_ (\p -> onGameStart p sglPlayer) (playersToList pls)
