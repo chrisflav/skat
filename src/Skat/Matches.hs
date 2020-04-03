@@ -33,10 +33,10 @@ match prepEnv = do
             let res = getResults
                     (game skatEnv)
                     sglPlayer
-                    (Skat.piles skatEnv)
+                    (Skat.Preperation.piles prepEnv)
                     (Skat.piles finished)
             publishGameResults res (bidders prepEnv)
-            return $ Just $ Match (Skat.piles skatEnv) res tricks sglPlayer
+            return $ Just $ Match (Skat.Preperation.piles prepEnv) res tricks sglPlayer
         Nothing -> putStrLn "no one wanted to play" >> return Nothing
 
 -- | predefined card distribution for testing purposes

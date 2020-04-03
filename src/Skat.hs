@@ -23,7 +23,6 @@ data SkatEnv = SkatEnv { piles :: Piles
                        , currentHand :: Hand }
                deriving Show
 
-type Trick = (CardS Owner, CardS Owner, CardS Owner)
 type Skat = StateT SkatEnv (WriterT [Trick] IO)
 
 runSkat :: Skat a -> SkatEnv -> IO (a, SkatEnv, [Trick])
