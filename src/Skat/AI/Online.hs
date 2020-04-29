@@ -119,7 +119,8 @@ choose :: (HasCard b, HasCard a) => (Communicator c, MonadPlayer m) => [CardS Pl
 choose table mayOuvert hand' = do
     gm <- game
     let hand = sortRender (getTrump gm) $ map toCard hand'
-    query (BS.unpack $ encode $ ChooseQuery hand table $ fmap (map toCard) mayOuvert)
+        ouvertCards = fmap (sortRender (getTrump gm) . map toCard) mayOuvert
+    query (BS.unpack $ encode $ ChooseQuery hand table ouvertCards)
     r <- response
     case decode (BS.pack r) of
         Just (ChosenResponse card) -> do
