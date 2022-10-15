@@ -8,6 +8,7 @@ import GHC.Generics (Generic, Generic1)
 import Data.Ord
 import Data.Monoid ((<>))
 import Data.List
+import Data.Set (Set)
 import qualified Data.Set as S
 import Control.Monad.State
 import Control.Monad.Reader
@@ -18,6 +19,7 @@ import Data.Bits
 import Debug.Trace
 
 import Skat
+import Skat.AI.Base
 import Skat.Utils
 import Skat.Card
 import Skat.Pile
@@ -30,14 +32,14 @@ data Option = H Hand
             | Skt
               deriving (Show, Eq, Ord, Generic, NFData)
 
-type Guess = Map Card [Option]
+type Guess = Map Card (Set Option)
 
 newGuess :: Guess
 newGuess = newGuessWith allCards
 
 newGuessWith :: [Card] -> Guess
 newGuessWith cards = M.fromList l
-    where l = map (\c -> (c, [H Hand1, H Hand2, H Hand3, Skt])) cards
+    where l = map (\c -> (c, S.fromList [H Hand1, H Hand2, H Hand3, Skt])) cards
 
 hasBeenPlayed :: Card -> Guess -> Guess
 hasBeenPlayed card = M.delete card
@@ -45,33 +47,33 @@ hasBeenPlayed card = M.delete card
 has :: Hand -> [Card] -> Guess -> Guess
 has hand cs = M.mapWithKey f
     where f card hands
-            | card `elem` cs = [H hand]
+            | card `elem` cs = S.singleton (H hand)
             | otherwise      = hands
 
 hasOnly :: Hand -> [Card] -> Guess -> Guess
 hasOnly hand cs = M.mapWithKey f
     where f card hands
-            | card `elem` cs = [H hand]
-            | otherwise      = delete (H hand) hands
+            | card `elem` cs = S.singleton (H hand)
+            | otherwise      = S.delete (H hand) hands
 
 hasOnly_ :: Option -> [Card] -> Guess -> Guess
 hasOnly_ option cs = M.mapWithKey f
     where f card hands
-            | card `elem` cs = [option]
-            | otherwise      = h option hands
-          h a b = delete a b
+            | card `elem` cs = S.singleton option
+            | otherwise      = S.delete option hands
 
 hasNoLonger :: Trump -> Hand -> TurnColour -> Guess -> Guess
 hasNoLonger trump hand effCol = M.mapWithKey f
     where f card hands
-            | effectiveColour trump card == effCol && (H hand) `elem` hands = filter (/=H hand) hands
+            | effectiveColour trump card == effCol && (H hand) `S.member` hands =
+                S.filter (/=H hand) hands
             | otherwise = hands
 
 isSkat :: [Card] -> Guess -> Guess
 isSkat cs = M.mapWithKey f
     where f card hands
-            | card `elem` cs = [Skt]
-            | otherwise      = if length cs == 2 then delete Skt hands else hands
+            | card `elem` cs = S.singleton Skt
+            | otherwise      = if length cs == 2 then S.delete Skt hands else hands
 
 choosen1 :: Int -> [a] -> [[a]]
 choosen1 !n !cs = map f (filter ((==n) . popCount) [0..(m-1)])
@@ -112,7 +114,7 @@ distributions2 !guess1 !(n1, n2, n3, nskt) = do
 
 carddist :: Option -> Int -> Guess -> [[Card]]
 carddist option n guess = choosen n options
-    where options = M.keys $ M.filter (option `elem`) guess
+    where options = M.keys $ M.filter (option `S.member`) guess
 
 carddistS :: Option -> Int -> StateT Guess [] [Card]
 carddistS option n = do
@@ -130,6 +132,53 @@ distributions3 guess (n1, n2, n3, n4) = (flip evalStateT) guess $ do
     return (hand1, hand2, hand3, skt)
   where cardsPerHand = (length guess-2-n1-n2-n3) `div` 3
 
+randomChoice :: (MonadRandom m, Monad m) => Set Option -> StateT (Int, Int, Int, Int) m Option
+randomChoice options = do
+    --when (null options) $ error "randomChoice: options are empty"
+    (n1, n2, n3, n4) <- get
+    let g (H Hand1) = n1 > 0
+        g (H Hand2) = n2 > 0
+        g (H Hand3) = n3 > 0
+        g Skt       = n4 > 0
+        opts = S.toList $ S.filter g options
+    --when (null opts) $ error "randomChoice: after filtering options are empty"
+    option <-  lift $ chooser opts
+    let (n1', n2', n3', n4') = case option of
+            H Hand1 -> (n1-1, n2, n3, n4)
+            H Hand2 -> (n1, n2-1, n3, n4)
+            H Hand3 -> (n1, n2, n3-1, n4)
+            Skt     -> (n1, n2, n3, n4-1)
+    put (n1', n2', n3', n4')
+    return option
+
+randomGuess :: (MonadRandom m, Monad m) => Guess -> (Int, Int, Int, Int) -> m Guess
+randomGuess guess (n1, n2, n3, n4) = (flip evalStateT) ( cardsPerHand + n1
+                                                       , cardsPerHand + n2
+                                                       , cardsPerHand + n3
+                                                       , 2 + n4
+                                                       ) $ do
+    foldM helper guess (M.keys guess)
+  where cardsPerHand = (length guess-2-n1-n2-n3) `div` 3
+        helper g card = do
+            let opts = M.findWithDefault (error "findWithDefault") card g
+            o <- randomChoice opts
+            pure $ M.insert card (S.singleton o) g
+        
+randomDistr :: (MonadRandom m, Monad m) => Guess -> (Int, Int, Int, Int) -> m Distribution
+randomDistr guess (n1, n2, n3, n4) = (flip evalStateT) ( cardsPerHand + n1
+                                                       , cardsPerHand + n2
+                                                       , cardsPerHand + n3
+                                                       , 2 + n4
+                                                       ) $ do
+    randomGuess <- foldM helper guess (M.keys guess)
+    let [d] = distributions randomGuess (n1, n2, n3, n4)
+    pure d
+  where cardsPerHand = (length guess-2-n1-n2-n3) `div` 3
+        helper g card = do
+            let opts = M.findWithDefault (error "findWithDefault") card g
+            o <- randomChoice opts
+            pure $ M.insert card (S.singleton o) g
+{-
 distributions1 :: Guess -> (Int, Int, Int, Int) -> [Distribution]
 distributions1 guess nos =
         helper (sortBy compareGuess $ M.toList guess) nos
@@ -155,6 +204,7 @@ distributions1 guess nos =
                     isOk Skt       = n4 < 2
                 in filterMap isOk (f card) hands
           cardsPerHand = (length guess - 2) `div` 3
+-}
 
 distributions = distributions3
 

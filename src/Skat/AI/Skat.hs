@@ -165,6 +165,22 @@ instance HasGameState Turn Bool Float SkatState where
                 card <- ev S.allowedCards newEnv
                 pure $ Turn newEnv (S.toCard card)
       where env = skatEnv s
+    simulate s
+        | Map.size (guess s) <= 2 = pure $ monteevaluate s
+        | otherwise = do
+            let currentPiles = ev (gets S.piles) env
+                table = S.tableCards currentPiles
+                n1 = length $ filter ((S.P S.Hand1==) . S.getPile) table
+                n2 = length $ filter ((S.P S.Hand2==) . S.getPile) table
+                n3 = length $ filter ((S.P S.Hand3==) . S.getPile) table
+                ns = (-n1, -n2, -n3, 0)
+            d <- randomDistr (guess s) ns
+            let newEnv = env { S.piles = updatePiles d (S.piles env) }
+                cards = ev S.allowedCards newEnv
+            card <- chooser cards
+            let newState = execute (Turn newEnv (S.toCard card)) s
+            Skat.AI.MonteCarlo.simulate newState
+      where env = skatEnv s
 
 ev :: StateT S.SkatEnv (Writer [S.Trick]) a -> S.SkatEnv -> a
 ev action = fst . runWriter . evalStateT action
@@ -186,9 +202,10 @@ playCLI n = do
                 liftIO $ putStrLn "iterating"
                 s <- get
                 let tree = Leaf s False (0, 0)
-                    t = runmonte n (foldM (\tree _ -> montecarlo tree) tree [1..20])
+                    t = runmonte n (foldM (\tree _ -> montecarlo tree) tree [1..100])
                     newstate = bestmove t
                 --liftIO $ putStrLn $ visualise t
+                liftIO $ print newstate
                 put newstate
                 lift (put $ skatEnv newstate)
             else do
@@ -204,7 +221,7 @@ playCLI n = do
             showBoard
             liftIO $ getLine
             -}
-            playCLI n
+            --playCLI n
    where
       --readTurn :: (MonadFail m, Read t, PlayableGame t l v p m) => m t
       readTurn :: S.Skat (S.CardS S.Owner)
@@ -228,7 +245,7 @@ initSkatEnv n =
     let gen = Rand.mkStdGen n
         --cards = S.shuffle gen S.allCards
         --piles = S.distribute cards
-        piles = S.cardDistr6
+        piles = S.cardDistr3
         players = P.Players
             (P.PL $ S.Stupid S.Single S.Hand1)
             (P.PL $ S.Stupid S.Team S.Hand2)
@@ -257,3 +274,6 @@ initSkatState =
 playSkat :: Int -> IO ()
 playSkat n = let env = skatEnv initSkatState
     in void $ S.evalSkat ( (flip runStateT) initSkatState (playCLI n) ) env
+
+skattree :: Tree Turn SkatState
+skattree = Leaf initSkatState False (0,0)

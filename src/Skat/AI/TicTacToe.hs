@@ -210,12 +210,12 @@ playCLI n = do
     if gameOver
         then announceWinner
         else do
-            current <- currentPlayer
-            --let current = False
+            --current <- currentPlayer
+            let current = False
             if not current then do
                 s <- get
                 let tree = Leaf s False (0, 0)
-                    t = bestmove $ runmonte n (foldM (\tree _ -> montecarlo tree) tree [1..5000])
+                    t = bestmove $ runmonte n (foldM (\tree _ -> montecarlo tree) tree [1..1000])
                 put t
             else do
                 showBoard

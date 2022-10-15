@@ -32,7 +32,7 @@ import qualified System.Random as Rand
 import Text.Printf
 import Data.List.Split
 
-import Skat.AI.Base
+import Skat.AI.Base hiding (simulate)
 import qualified Skat as S
 import qualified Skat.Card as S
 import qualified Skat.Operations as S
@@ -98,26 +98,6 @@ valuation Pending{}      = (0,0)
 
 deriving instance (Show s, Show t) => Show (Tree t s)
 
-class MonadRandom m where
-    random :: Random a => m a
-    chooser :: [a] -> m a
-
-instance MonadRandom IO where
-    random = Rand.randomIO
-    chooser os = (os!!) <$> Rand.randomRIO (0, length os -1)
-
-instance MonadRandom (State Rand.StdGen) where
-    random = do
-        gen <- get
-        let (a, gen') = Rand.random gen
-        put gen'
-        return a
-    chooser os = do
-        gen <- get
-        let (a, gen') = Rand.randomR (0, length os -1) gen
-        put gen'
-        return (os !! a)
-
 {-
 valuetonum  :: (Fractional a, Value v) => v -> a
 valuetonum v
@@ -143,6 +123,8 @@ class (Player p, Value d) => HasGameState t p d s | s -> d, s -> p, s -> t where
     execute :: t -> s -> s
     monteevaluate :: s -> d
     current :: s -> p
+    simulate :: (Monad m, MonadRandom m) => s -> m d
+    simulate = montesimulate
 
 montecarlo :: (Show s, Show t, Eq p, Show d, Monad m, HasGameState t p d s, MonadRandom m)
            => Tree t s
@@ -151,12 +133,12 @@ montecarlo (Pending state turn) = do
     let currentTeam = current state
         state' = execute turn state
     -- objectively get a final score of random playout (independent of perspective)
-    values <- replicateM 1 (montesimulate state')
-    let tr = if maxing (current state') then id else invert
+    values <- replicateM 100 (simulate state')
+    let tr = if maxing (current state) then id else invert
         vs = fmap (tonum . tr) values
-        n = sum vs / 1
+        n = sum vs
     --let v = if maxing (current state') then value else invert value
-    let val = (n, 1)
+    let val = (n, 100)
     pure $ Leaf state' False val
 montecarlo (Leaf state terminal d)
    | terminal || length ms == 0 = pure $ Leaf state True d
@@ -182,12 +164,12 @@ montecarlo n@(Node state _ d children)
                 else
                     if current state == current (treestate updated)
                             then diff
-                            else 1 - diff
+                            else fromIntegral (simruns updated) - diff
             newWins = diff2 + fst d
         --return $ trace ("updating node " ++ show diff2 ++ "\n" ++ show updated ++ "\n" ++ show bestChild) (Node state False (newWins, newSimRuns) cs)
         return $ Node state False (newWins, newSimRuns) cs
 
-montesimulate :: (Monad m, MonadRandom m, HasGameState t p d s, Show d)
+montesimulate :: (Monad m, MonadRandom m, HasGameState t p d s)
               => s
               -> m d
 montesimulate state = case moves state of

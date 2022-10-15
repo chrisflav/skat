@@ -7,6 +7,8 @@
 
 module Skat.AI.Base where
 
+import System.Random (Random)
+import qualified System.Random as Rand
 import Control.Monad.State
 import Control.Exception (assert)
 import Control.Monad.Fail
@@ -46,3 +48,25 @@ class (MonadIO m, Show t, Show v, Show p, MonadGame t l v p m) => PlayableGame t
 
 class Choose t m | m -> t where 
     choose :: m t
+
+class MonadRandom m where
+    random :: Random a => m a
+    chooser :: [a] -> m a
+
+instance MonadRandom IO where
+    random = Rand.randomIO
+    chooser [] = error "chooser: empty list"
+    chooser os = (os!!) <$> Rand.randomRIO (0, length os -1)
+
+instance MonadRandom (State Rand.StdGen) where
+    random = do
+        gen <- get
+        let (a, gen') = Rand.random gen
+        put gen'
+        return a
+    chooser [] = error "chooser: empty list"
+    chooser os = do
+        gen <- get
+        let (a, gen') = Rand.randomR (0, length os -1) gen
+        put gen'
+        return (os !! a)
