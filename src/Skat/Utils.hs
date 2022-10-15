@@ -95,3 +95,7 @@ safeToEnum n
     | otherwise            = Just $ toEnum n
   where maxN = fromEnum (maxBound :: a)
         minN = fromEnum (minBound :: a)
+
+updateAt :: Int -> [a] -> a -> [a]
+updateAt n xs y = map f $ zip [0..] xs
+    where f (i, x) = if i == n then y else x

@@ -1,12 +1,15 @@
+{-# LANGUAGE FlexibleContexts #-}
+
 module Skat.Operations (
     turn, turnGeneric, play, playOpen,
-    play_, sortRender, undo_, gameOver
+    play_, sortRender, undo_, gameOver,
+    countGame
 ) where
 
 import Control.Monad.State
 import Control.Monad.Catch
 import Control.Exception hiding (catch, bracketOnError)
-import Control.Monad.Writer (tell)
+import Control.Monad.Writer
 import System.Random (newStdGen, randoms)
 import Data.List
 import Data.Ord
@@ -21,7 +24,7 @@ import Skat.Player (chooseCard, Players(..), Player(..), PL(..),
 import Skat.Utils (shuffle)
 import Skat.Bidding
 
-play_ :: HasCard c => c -> Skat ()
+play_ :: (MonadWriter [Trick] m, MonadPlayer m, MonadState SkatEnv m, HasCard c) => c -> m ()
 play_ card = do
     hand <- gets currentHand
     trCol <- trump
@@ -82,7 +85,7 @@ turnGeneric playFunc depth = do
 turn :: Skat (Int, Int)
 turn = turnGeneric play 10
 
-evaluateTable :: Skat Hand
+evaluateTable :: (MonadPlayer m, MonadState SkatEnv m, MonadWriter [Trick] m) => m Hand
 evaluateTable = do
     trumpCol <- trump
     turnCol <- gets turnColour
@@ -95,7 +98,7 @@ evaluateTable = do
     tell [(table !! 2, table !! 1, table !! 0)]
     return $ hand winner
 
-countGame :: Skat (Int, Int)
+countGame :: (MonadState SkatEnv m) => m (Int, Int)
 countGame = getp count
 
 play :: (Show p, Player p) => p -> Skat Card
@@ -124,7 +127,7 @@ playOpen p = do
     modifyp $ playCard (hand p) card
     return card
 
-gameOver :: Skat Bool
+gameOver :: (MonadPlayer m, MonadState SkatEnv m) => m Bool
 gameOver = do
     tr <- trump
     case tr of

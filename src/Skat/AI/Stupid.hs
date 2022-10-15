@@ -19,7 +19,7 @@ instance Player Stupid where
     chooseCard p _ _ _ hand = do
         trumpCol <- trump
         turnCol <- turnColour
-        liftIO $ threadDelay 1000000
+        --liftIO $ threadDelay 1000000
         let possible = filter (isAllowed trumpCol turnCol hand) hand
         return (toCard $ head possible, p)
 

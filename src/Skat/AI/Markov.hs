@@ -17,13 +17,16 @@ import Control.Exception (assert)
 import Control.Monad.Fail
 import Data.Ord
 import Text.Read (readMaybe)
-import Data.List (maximumBy, sortBy)
+import Data.List (maximumBy, sortBy, delete)
 import Debug.Trace
 import Data.Ratio
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Map (Map)
 import qualified Data.Map as Map
+import Data.Bits
+import Data.Vector (Vector)
+import qualified Data.Vector as Vector
 
 import qualified Skat as S
 import qualified Skat.Card as S
@@ -33,22 +36,21 @@ import qualified Skat.Player as S hiding (trumpColour, turnColour)
 import qualified Skat.Render as S
 --import TestEnvs (env3, shuffledEnv2)
 
-data Probability d a = Or (Set a) d
-                     | Probability { value :: a
+data Possibility d a = Possibility { value :: a
                                    , probability :: d
                                    }
 
-newtype Distribution d a = Distribution { runDistribution :: [Probability d a] }
+newtype Distribution d a = Distribution { runDistribution :: [Possibility d a] }
 
 instance Num d => Monad (Distribution d) where
     return :: a -> Distribution d a
-    return x = Distribution [Probability x 1]
+    return x = Distribution [Possibility x 1]
     (>>=) :: Distribution d a -> (a -> Distribution d b) -> Distribution d b
     (Distribution ps) >>= f = Distribution $ do
-        (Probability x1 p1) <- ps
+        (Possibility x1 p1) <- ps
         let (Distribution ds) = f x1
-        (Probability x2 p2) <- ds
-        return $ Probability x2 (p1*p2)
+        (Possibility x2 p2) <- ds
+        return $ Possibility x2 (p1*p2)
 
 instance Num d => Applicative (Distribution d) where
     pure = return
@@ -60,23 +62,118 @@ instance Num d => Functor (Distribution d) where
 sumDist :: (Num d, Ord a) => Distribution d a -> Distribution d a
 sumDist = distFromMap . distToMap
     where distToMap (Distribution ps) = Map.fromListWith (+) $ do
-            (Probability x p) <- ps
+            (Possibility x p) <- ps
             return (x, p)
           distFromMap m = Distribution $ do
             (x, p) <- Map.toList m
-            return $ Probability x p
+            return $ Possibility x p
 
-deriving instance (Show d, Show a) => Show (Probability d a)
+deriving instance (Show d, Show a) => Show (Possibility d a)
 deriving instance (Show d, Show a) => Show (Distribution d a)
-deriving instance (Eq d, Eq a) => Eq (Probability d a)
+deriving instance (Eq d, Eq a) => Eq (Possibility d a)
 deriving instance (Eq d, Eq a) => Eq (Distribution d a)
-deriving instance (Ord d, Ord a) => Ord (Probability d a)
+deriving instance (Ord d, Ord a) => Ord (Possibility d a)
 deriving instance (Ord d, Ord a) => Ord (Distribution d a)
+
+drawSome :: Int -> StateT (Set S.Card) (Distribution Rational) (Set S.Card)
+drawSome n = do
+    s <- get
+    let ds = sumDist $ runStateT (Set.fromList <$> replicateM n draw) s
+    (d, s') <- lift ds
+    put s'
+    return d
+    --put s'
+
+draw2 = sumDist $ (flip evalStateT) (Set.fromList $ take 22 S.allCards) do
+    ss <- replicateM 5 (drawSome 2)
+    return $ Set.unions ss
+
+basen = 22
+taken = 10
+
+allCards = Vector.fromList $ take basen S.allCards
+
+example = stupid taken (Set.fromList $ take basen S.allCards)
+example2 = stupid2 taken (take basen S.allCards)
+example3 = stupid3 taken (take basen S.allCards)
+example4 = smart taken (take basen S.allCards)
+example5 = stupid4 taken allCards
+example6 = stupid5 taken (take basen S.allCards)
+
+stupid :: Int -> Set S.Card -> Set (Set S.Card)
+stupid 0 _ = Set.singleton Set.empty
+stupid n cs
+    | length cs == 0 = Set.empty
+    | otherwise = xs
+  where f :: S.Card -> Set (Set S.Card)
+        f c = let cs' = Set.delete c cs
+                  distrs = stupid (n-1) cs'
+                  distrs' = Set.map (Set.insert c) distrs
+              in distrs'
+        --xs :: Set (Set (Set S.Card))
+        xs = Set.foldr (\c s -> Set.union s $ f c) Set.empty cs
+
+--stupid2 :: (Monoid f, Foldable f, Functor f) => Int -> f S.Card -> f (f S.Card)
+stupid2 0 _ = [mempty]
+stupid2 n cs
+    | length cs == 0 = mempty
+    | otherwise = xs
+  where f c = let cs' = delete c cs
+                  distrs = stupid2 (n-1) cs'
+                  distrs' = fmap (c:) distrs
+              in distrs'
+        --xs :: Set (Set (Set S.Card))
+        xs = foldr (\c s -> s <> f c) mempty cs
+
+stupid3 :: Int -> [S.Card] -> [[S.Card]]
+stupid3 n cs = map (f cs) (filter ((==n) . popCount) [1..m])
+    where m = 2^(length cs) :: Int
+          f cs i = collect cs $ filter (< length cs) $ getSetBits i
+          collect l idx = map (l!!) idx
+
+getSetBits :: Int -> [Int]
+getSetBits a = filter (\i -> 2^i .&. a /= 0) [0..a]
+
+-- very bad suddenly
+stupid5 :: Int -> [S.Card] -> Set (Set S.Card)
+stupid5 n cs = Set.map (Set.fromList . f cs) (Set.filter ((==n) . popCount) $ Set.fromList [1..m])
+    where m = 2^(length cs) :: Int
+          f cs i = collect cs $ filter (< length cs) $ getSetBits i
+          collect l idx = map (\i -> l!!i) idx
+
+stupid4 :: Int -> Vector S.Card -> Vector [S.Card]
+stupid4 n cs = fmap f (Vector.filter ((==n) . popCount) bs)
+    where bs = Vector.fromList [1..m]
+          m = 2^(length cs) :: Int
+          f i = collect $ filter (< length cs) $ getSetBits i
+          collect idx = map (\i -> cs Vector.! (i-1)) idx
+          getSetBits a = filter ((/=0) . (.&.a)) [1..a]
+          {-
+          getSetBits a
+            | popCount a == n = filter (\k -> (k.&.a) /= 0) [1..a]
+            | otherwise       = []
+        -}
+
+
+smart n = map Set.fromList . stupid3 n
+
+carddist :: Int -> Set S.Card -> Distribution Rational (Set S.Card)
+carddist n cs = Distribution $ fmap (\x -> Possibility x (1%l)) raw
+    where raw = smart n cards
+          l = fromIntegral $ length raw
+          cards = Set.toList cs
+
+carddistS :: Int -> StateT (Set S.Card) (Distribution Rational) (Set S.Card)
+carddistS n = do
+    cards <- get
+    sels <- lift $ carddist n cards
+    put $ cards `Set.difference` sels
+    return sels
 
 draw :: StateT (Set S.Card) (Distribution Rational) S.Card
 draw = do
     cards <- get
-    card <- lift $ Distribution $ Set.toList $ Set.map (flip Probability $ (1 % (fromIntegral $ length cards))) cards
+    card <- lift $ Distribution $ Set.toList $ Set.map (flip Possibility $ (1 % (fromIntegral $ length cards))) cards
     let cards' = Set.delete (card) cards
     put cards'
     return card
@@ -86,29 +183,29 @@ draw2 :: StateT (Set S.Card) Identity (Distribution Rational S.Card)
 draw2 = do
     cards <- get
     cards <- get
-    card <- lift $ Distribution $ Set.toList $ Set.map (flip Probability $ (1 % (fromIntegral $ length cards))) cards
+    card <- lift $ Distribution $ Set.toList $ Set.map (flip Possibility $ (1 % (fromIntegral $ length cards))) cards
     let cards' = Set.delete (card) cards
     put cards'
     return card
 -}
 
-coprod :: (Ord a, Num d) => Probability d a -> Probability d a -> Probability d a
-coprod (Probability x p) (Probability y q) = Or (Set.fromList [x,  y]) $ p + q
+{-
+coprod :: (Ord a, Num d) => Possibility d a -> Possibility d a -> Possibility d a
+coprod (Possibility x p) (Possibility y q) = Or (Set.fromList [x,  y]) $ p + q
+-}
 
-skat :: Distribution Rational (Set S.Card, Set S.Card, Set S.Card, Set S.Card)
-skat = (flip evalStateT) (Set.fromList $ take 8 S.allCards) $ do
-    fstHand <- replicateM 2 draw
-    sndHand <- replicateM 2 draw
-    trdHand <- replicateM 2 draw
-    skt <- replicateM 2 draw
-    return ( Set.fromList fstHand
-           , Set.fromList sndHand
-           , Set.fromList trdHand
-           , Set.fromList skt
+skat :: Distribution Rational (Set S.Card, Set S.Card, Set S.Card)
+skat = (flip evalStateT) (Set.fromList $ take 22 S.allCards) $ do
+    sndHand <- carddistS 10
+    trdHand <- carddistS 10
+    skt <- carddistS 2
+    return ( sndHand
+           , trdHand
+           , skt
            )
 
 coin :: Distribution Rational Bool
-coin = Distribution [ Probability True (1%2), Probability False (1%2)]
+coin = Distribution [ Possibility True (1%2), Possibility False (1%2)]
 
 tosstwice :: Distribution Rational (Bool, Bool)
 tosstwice = do
@@ -281,7 +378,7 @@ updateAt n xs y = map f $ zip [0..] xs
     where f (i, x) = if i == n then y else x
 
 toss :: Distribution Rational Coin
-toss = Distribution [Probability Head (1%2), Probability Tail (1%2)]
+toss = Distribution [Possibility Head (1%2), Possibility Tail (1%2)]
 
 data Coin = Head
           | Tail

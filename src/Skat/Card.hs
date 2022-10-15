@@ -2,9 +2,12 @@
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DeriveAnyClass #-}
 
 module Skat.Card where
 
+import GHC.Generics (Generic, Generic1) 
 import Data.List
 import Data.Foldable (Foldable)
 import qualified Data.Foldable as F
@@ -29,7 +32,7 @@ data Type = Seven
           | Ten
           | Ace
           | Jack
-            deriving (Eq, Ord, Show, Enum, Read, Bounded)
+            deriving (Eq, Ord, Show, Enum, Read, Bounded, Generic, NFData)
 
 data NullType = NSeven
               | NEight
@@ -53,7 +56,7 @@ data Colour = Diamonds
             | Hearts
             | Spades
             | Clubs
-              deriving (Eq, Ord, Show, Enum, Read, Bounded)
+              deriving (Eq, Ord, Show, Enum, Read, Bounded, Generic, NFData)
 
 data Trump = TrumpColour Colour
            | Jacks
@@ -65,7 +68,7 @@ data TurnColour = TurnColour Colour
                   deriving (Show, Eq)
 
 data Card = Card Type Colour
-            deriving (Eq, Show, Ord, Read, Bounded)
+            deriving (Eq, Show, Ord, Read, Bounded, Generic)
 
 getType :: Card -> Type
 getType (Card t _) = t

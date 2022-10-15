@@ -115,7 +115,7 @@ instance MonadPlayer m => MonadPlayer (Online a m) where
     singlePlayer = lift singlePlayer
     game = lift game
 
-choose :: (HasCard b, HasCard a) => (Communicator c, MonadPlayer m) => [CardS Played] -> Maybe [b] -> [a] -> Online c m Card
+choose :: (MonadIO m, HasCard b, HasCard a) => (Communicator c, MonadPlayer m) => [CardS Played] -> Maybe [b] -> [a] -> Online c m Card
 choose table mayOuvert hand' = do
     gm <- game
     let hand = sortRender (getTrump gm) $ map toCard hand'
@@ -128,7 +128,7 @@ choose table mayOuvert hand' = do
             if card `elem` hand && allowed then return card else choose table mayOuvert hand'
         Nothing -> choose table mayOuvert hand'
 
-cardPlayed :: (Communicator c, MonadPlayer m) => CardS Played -> Online c m ()
+cardPlayed :: (MonadIO m, Communicator c, MonadPlayer m) => CardS Played -> Online c m ()
 cardPlayed card = query (BS.unpack $ encode $ CardPlayedQuery card)
 
 -- | QUERIES AND RESPONSES
