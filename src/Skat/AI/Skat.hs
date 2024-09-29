@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE TypeSynonymInstances #-}
 {-# LANGUAGE FlexibleInstances #-}
@@ -5,20 +6,26 @@
 {-# LANGUAGE FunctionalDependencies #-}
 {-# LANGUAGE TupleSections #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE DeriveGeneric #-}
 
 module Skat.AI.Skat where
 
+import Data.String
+import System.IO
+import GHC.Generics
 import Control.Monad.State
 import Control.Exception (assert)
 import Control.Monad.Fail
 import Control.Monad.Writer
 import Data.Ord
+import Data.Aeson hiding (Value)
 import Text.Read (readMaybe)
 import Data.List (maximumBy, sortBy)
 import Debug.Trace
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified System.Random as Rand
+import qualified Data.ByteString.Lazy.Char8 as BS8
 
 import System.IO.Unsafe
 
@@ -61,7 +68,14 @@ data SkatState = SkatState { skatEnv :: S.SkatEnv
                            , self :: S.Hand
                            , guess :: Guess
                            }
-                 deriving Show
+                 deriving (Show, Generic)
+
+instance ToJSON SkatState where
+    toJSON state = object [ "guess" .= toJSON (guess state)
+                          , "table" .= toJSON (S.tableCards $ S.piles $ skatEnv state)
+                          , "won_single" .= toJSON (S.wonCards S.Single $ S.piles $ skatEnv state)
+                          , "won_team" .= toJSON (S.wonCards S.Team $ S.piles $ skatEnv state)
+                          ]
 
 instance Draw SkatState where
     draw = show . S.tableCards . S.piles . skatEnv
@@ -129,6 +143,9 @@ data Turn = Turn { turnStartingEnv :: S.SkatEnv
                  , turnCard :: S.Card }
             deriving Show
 
+instance ToJSON Turn where
+    toJSON turn = object [ "turn_card" .= turnCard turn ]
+
 instance Draw Turn where
     draw = show . turnCard
 
@@ -140,9 +157,17 @@ instance HasGameState Turn Bool Float SkatState where
     monteevaluate s = let (sgl, tm) = ev S.countGame (skatEnv s)
         in if sgl > tm then 1.0 else 0.0 --fromIntegral sgl / (fromIntegral $ sgl + tm)
     execute turn state =
-        let newEnv = ex (S.play_ card) env
+        let tbl = ev (S.getp S.tableCards) env
+            curhand = S.currentHand env
+            trpCol :: S.Trump
+            trpCol = ev (S.getTrump <$> gets S.skatGame) env
+            turnCol = ev (gets S.turnColour) env
+            observed = observe trpCol turnCol (card':tbl) (guess state)
+            guess' = card `hasBeenPlayed` observed
+            card' = S.CardS card (S.P curhand)
+            newEnv = ex (S.play_ card) env
         in  state { skatEnv = newEnv
-                  , guess = card `hasBeenPlayed` (guess state)
+                  , guess = guess'
                   }
       where env = turnStartingEnv turn
             card = turnCard turn
@@ -202,10 +227,20 @@ playCLI n = do
                 liftIO $ putStrLn "iterating"
                 s <- get
                 let tree = Leaf s False (0, 0)
-                    t = runmonte n (foldM (\tree _ -> montecarlo tree) tree [1..100])
+                    l = length $ guess s
+                    depth
+                      | l >= 26   = 15
+                      | l >= 20   = 100
+                      | l >= 14   = 2000
+                      | otherwise = 5000
+                    t = runmonte n (foldM (\tree _ -> montecarlo tree) tree [1..depth])
                     newstate = bestmove t
-                --liftIO $ putStrLn $ visualise t
+                    json :: String
+                    json = BS8.unpack $ encode t
                 liftIO $ print newstate
+                --liftIO $ withFile "tree.json" WriteMode $ \handle ->
+                --    hPutStrLn handle json
+                --liftIO $ putStrLn $ visualise t
                 put newstate
                 lift (put $ skatEnv newstate)
             else do
@@ -215,7 +250,11 @@ playCLI n = do
                 lift $ play t
                 s <- get
                 env <- lift get
-                let s' = s { skatEnv = env }
+                let guess' = (S.toCard t) `hasBeenPlayed` (guess s)
+                observed <- lift $ observeS guess'
+                let s' = s { skatEnv = env
+                           , guess = observed
+                           }
                 put s'
             {-
             showBoard
@@ -245,13 +284,13 @@ initSkatEnv n =
     let gen = Rand.mkStdGen n
         --cards = S.shuffle gen S.allCards
         --piles = S.distribute cards
-        piles = S.cardDistr3
+        piles = S.cardDistr9
         players = P.Players
             (P.PL $ S.Stupid S.Single S.Hand1)
             (P.PL $ S.Stupid S.Team S.Hand2)
             (P.PL $ S.Stupid S.Team S.Hand3)
     in S.SkatEnv { S.piles = piles
-                 , S.turnColour = Nothing
+                 , S.turnColour = Just (S.TurnColour S.Hearts)
                  , S.skatGame = S.Colour S.Spades S.Einfach
                  , S.players = players
                  , S.currentHand = S.Hand1

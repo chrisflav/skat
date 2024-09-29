@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE BlockArguments #-}
 {-# LANGUAGE TypeSynonymInstances #-}
@@ -9,9 +10,11 @@
 {-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE ImportQualifiedPost #-}
 {-# LANGUAGE UndecidableInstances #-}
+{-# LANGUAGE DeriveGeneric #-}
 
 module Skat.AI.MonteCarlo where
 
+import GHC.Generics
 import Control.Monad.State
 import Control.Exception (assert)
 import Control.Monad.Fail
@@ -31,6 +34,7 @@ import System.Random (Random)
 import qualified System.Random as Rand
 import Text.Printf
 import Data.List.Split
+import Data.Aeson hiding (Value)
 
 import Skat.AI.Base hiding (simulate)
 import qualified Skat as S
@@ -48,6 +52,19 @@ type SimCount = Int
 data Tree t s = Leaf    s Bool (WinCount, SimCount)
               | Node    s Bool (WinCount, SimCount) [Tree t s]
               | Pending s t
+                deriving (Generic)
+
+instance (ToJSON t, ToJSON s) => ToJSON (Tree t s) where
+    toJSON x@Leaf{} = object [ "state" .= toJSON (treestate x)
+                             , "valuation" .= toJSON (valuation x)
+                             ]
+    toJSON x@(Node _ _ _ children) = object [ "state" .= toJSON (treestate x)
+                                            , "valuation" .= toJSON (valuation x)
+                                            , "children" .= toJSON children
+                                            ]
+    toJSON x@(Pending _ t) = object [ "valuation" .= ("pending" :: String)
+                                    , "turn" .= toJSON t
+                                    ]
 
 simruns :: Tree t s -> SimCount
 simruns (Leaf _ _ d)   = snd d
@@ -106,8 +123,10 @@ valuetonum v
     | v == tie  = 0.5
 -}
 
+{-
 restoint :: (Player p, Value v) => p -> v -> Float
 restoint p v = tonum $ if maxing p then v else invert v
+-}
 
 {-
 updateval :: (Player p, Value d) => p -> [d] -> (WinCount, SimCount) -> (WinCount, SimCount)
@@ -133,12 +152,13 @@ montecarlo (Pending state turn) = do
     let currentTeam = current state
         state' = execute turn state
     -- objectively get a final score of random playout (independent of perspective)
-    values <- replicateM 100 (simulate state')
-    let tr = if maxing (current state) then id else invert
+    values <- replicateM 1000 (simulate state')
+    let --tr = if maxing (current state) then id else invert
+        tr = id
         vs = fmap (tonum . tr) values
         n = sum vs
     --let v = if maxing (current state') then value else invert value
-    let val = (n, 100)
+    let val = (n, 1000)
     pure $ Leaf state' False val
 montecarlo (Leaf state terminal d)
    | terminal || length ms == 0 = pure $ Leaf state True d
@@ -152,20 +172,22 @@ montecarlo n@(Node state _ d children)
         in pure $ Node state True d' children
   | otherwise = do
         let myruns = snd d
-            cmp c = if isterminal c then -1 else selectcoeff myruns $ valuation c
+            cmp c
+                | isterminal c = -1
+                | otherwise = selectcoeff (maxing $ current state) myruns $ valuation c
             (idx, bestChild) =
                 maximumBy (comparing $ cmp . snd) $ zipWith (,) [0..] children
         updated <- montecarlo bestChild
         let cs = updateAt idx children updated
             newSimRuns = simruns updated - simruns bestChild + snd d
             diff = wins updated - wins bestChild
-            diff2 = 
-                if newSimRuns == snd d then 0
-                else
-                    if current state == current (treestate updated)
-                            then diff
-                            else fromIntegral (simruns updated) - diff
-            newWins = diff2 + fst d
+            --diff2 = 
+            --    if newSimRuns == snd d then 0
+            --    else
+            --        if current state == current (treestate updated)
+            --                then diff
+            --                else fromIntegral (simruns updated) - diff
+            newWins = diff + fst d
         --return $ trace ("updating node " ++ show diff2 ++ "\n" ++ show updated ++ "\n" ++ show bestChild) (Node state False (newWins, newSimRuns) cs)
         return $ Node state False (newWins, newSimRuns) cs
 
@@ -189,15 +211,17 @@ bestmove (Node s _ _ cs) = treestate $ selection (comparing $ rate . valuation) 
           mxing = maxing . current $ s
           selection = if mxing then maximumBy else minimumBy
 -}
-bestmove :: Tree t s -> s
+bestmove :: (HasGameState t p d s, Player p) => Tree t s -> s
 bestmove (Leaf s _ _) = s
-bestmove (Node s _ _ cs) = treestate $ maximumBy (comparing $ rate . valuation) cs
+bestmove (Node s _ _ cs) = treestate $ choice (comparing $ rate . valuation) cs
     where rate (w, s) = w / fromIntegral s
+          choice = if maxing (current s) then maximumBy else minimumBy
 
-selectcoeff :: SimCount -> (WinCount, SimCount) -> Float
-selectcoeff _ (_, 0) = 10000000
-selectcoeff t (w, s) = w / fromIntegral s + explorationParam * sqrt (log (fromIntegral t) / fromIntegral s)
+selectcoeff :: Bool -> SimCount -> (WinCount, SimCount) -> Float
+selectcoeff _ _ (_, 0) = 10000000
+selectcoeff m t (w, s) = w' / fromIntegral s + explorationParam * sqrt (log (fromIntegral t) / fromIntegral s)
     where explorationParam = sqrt 2
+          w' = if m then w else fromIntegral s - w 
 
 reevaluate :: Tree t s -> (WinCount, SimCount)
 reevaluate tree
@@ -218,9 +242,10 @@ reevaluateminmax tree
         (Node state _ _ children) ->
             let vals = fmap ((\(w, s) -> w / fromIntegral s) . valuation) children
         --        m = maxing . current $ state
-                childrenMaxing = all (maxing . current . treestate) children
+                --childrenMaxing = all (maxing . current . treestate) children
                 selfMaxing = maxing . current $ state
-                newval = if childrenMaxing /= selfMaxing then 1 - maximum vals else maximum vals
+                choice = if selfMaxing then maximum else minimum
+                newval = choice vals
             in (newval, 1)
 
 --playCLI :: (MonadFail m, Read t, Choose t m, PlayableGame t l v p m) => m ()
