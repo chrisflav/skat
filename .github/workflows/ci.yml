@@ -121,9 +121,9 @@ jobs:
           done
           python3 -I scripts/compare_results.py parallel-1.json parallel-3.json
 
-  # The play page's Rust workspace (play/): formatting, lints, the oldest
-  # supported Rust, the tests (with the network's weights, which build.sh
-  # fetches and checks first) and the WebAssembly build.
+  # The play page (play/): formatting, lints, the oldest supported Rust, the
+  # tests (with the network's weights, which build.sh fetches and checks
+  # first), the WebAssembly build and whole games in a browser.
   play:
     runs-on: ubuntu-latest
 
@@ -151,6 +151,14 @@ jobs:
       - name: Tests
         working-directory: play
         run: cargo test --release
+
+      # Whole games through the page in the runner's Chrome (Playwright drives
+      # the installed browser, nothing is downloaded but the Python package).
+      - name: The page in a browser
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pw"
+          "$RUNNER_TEMP/pw/bin/pip" install playwright==1.66.1
+          "$RUNNER_TEMP/pw/bin/python" play/test_page.py play/dist --require-net
 
   # The sandbox with real Docker: the example submissions are built into images
   # and run in containers, the probe checks the isolation from inside, and a
