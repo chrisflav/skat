@@ -1,0 +1,137 @@
+name: Site
+
+# Rebuilds and deploys the website without a tournament: for changes of the
+# site generator and the play page, and after every Leaderboard run (so that
+# the site always has the generator and play page of the latest master; the
+# Leaderboard deploys the code it started with, possibly hours earlier). The
+# results come from the published site, as in the Leaderboard workflow; no
+# submission code runs here.
+#
+# Deploys are serialized with the Leaderboard's (concurrency group
+# pages-deploy), and a deploy is refused if the published history grew after
+# this run fetched it, so a site-only run never drops new results.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'play/**'
+      - 'docs/site/**'
+      - 'Site.lean'
+      - 'Skat/League/Site.lean'
+      - '.github/workflows/site.yml'
+  workflow_run:
+    workflows: [Leaderboard]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a newer run replaces a waiting one; a running one finishes
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+jobs:
+  site:
+    # after a Leaderboard run only if it deployed (on failure there is nothing new)
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # the last successful Leaderboard run
+      actions: read
+    outputs:
+      runs: ${{ steps.count.outputs.runs }}
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: leanprover/lean-action@24581d74d674803a25a81b10b059c5c0cdd344c6 # v1.6.2
+        with:
+          build-args: skat-site
+          test: false
+
+      - name: Build the play page
+        run: |
+          rustup target add wasm32-unknown-unknown
+          REQUIRE_WEIGHTS=1 play/build.sh
+
+      # As in the Leaderboard workflow (scripts/fetch_published_runs.sh): the
+      # history must contain the last successful Leaderboard run.
+      - name: Fetch the published results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUST: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          SITE="https://$GITHUB_REPOSITORY_OWNER.github.io/${GITHUB_REPOSITORY#*/}"
+          LAST_SHA=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/leaderboard.yml/runs?status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // ""')
+          echo "last successful Leaderboard run: ${LAST_SHA:-none}"
+          export LAST_SHA
+          scripts/fetch_published_runs.sh "$SITE" "$RUNNER_TEMP/runs" "$RUNNER_TEMP/old-count"
+          ls "$RUNNER_TEMP/runs"
+
+      - name: Build the site
+        run: |
+          .lake/build/bin/skat-site --runs "$RUNNER_TEMP/runs" --out "$RUNNER_TEMP/site" \
+            --repo "https://github.com/$GITHUB_REPOSITORY"
+
+      - name: The history does not shrink
+        id: count
+        run: |
+          old=$(cat "$RUNNER_TEMP/old-count")
+          new=$(jq length "$RUNNER_TEMP/site/data/runs.json")
+          echo "runs: $old published, $new now"
+          if [ "$new" -lt "$old" ]; then
+            echo "the new site has fewer runs than the published one: not deploying"
+            exit 1
+          fi
+          echo "runs=$new" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    needs: site
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      # A Leaderboard run may have published new results since the site job
+      # fetched the history: then this site would drop them.
+      - name: The published history has not grown meanwhile
+        env:
+          BUILT: ${{ needs.site.outputs.runs }}
+          BUST: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          SITE="https://$GITHUB_REPOSITORY_OWNER.github.io/${GITHUB_REPOSITORY#*/}"
+          code=$(curl -sSL --retry 3 -H 'Cache-Control: no-cache' -o runs.json -w '%{http_code}' \
+            "$SITE/data/runs.json?run=$BUST-deploy") || { echo "cannot reach $SITE/data/runs.json"; exit 1; }
+          case "$code" in
+            200) published=$(jq length runs.json) ;;
+            404) published=0 ;;
+            *) echo "runs.json: HTTP $code"; exit 1 ;;
+          esac
+          echo "runs: $published published now, $BUILT in this site"
+          if [ "$published" -gt "$BUILT" ]; then
+            echo "new results were published meanwhile: not deploying (the next run picks them up)"
+            exit 1
+          fi
+
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

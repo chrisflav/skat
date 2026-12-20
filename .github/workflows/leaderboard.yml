@@ -23,12 +23,16 @@ on:
   # changes of the registry, the harness or the house agent
   push:
     branches: [master]
-    # not for documentation alone (the site's own fragments do count)
+    # not for documentation alone, and not for the site generator or the play
+    # page: the Site workflow rebuilds the site for those without a tournament
     paths:
       - '**'
       - '!**.md'
       - '!docs/**'
-      - 'docs/site/**'
+      - '!play/**'
+      - '!Site.lean'
+      - '!Skat/League/Site.lean'
+      - '!.github/workflows/site.yml'
   workflow_dispatch:
     inputs:
       fresh-history:
@@ -256,6 +260,11 @@ jobs:
   deploy:
     needs: site
     runs-on: ubuntu-latest
+    # one deploy at a time with the Site workflow's, which checks before it
+    # deploys that no new results were published meanwhile
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write
