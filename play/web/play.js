@@ -9,7 +9,14 @@
 // 2 Rearhand).
 
 const HERE = new URL('.', import.meta.url);
-const asset = (p) => new URL(p, HERE).href;
+// The bundle's version (play.js?v=HASH, from build.sh): passed on to the worker, the engine and
+// the images, so that a browser never mixes cached files of two versions.
+const VERSION = new URL(import.meta.url).searchParams.get('v');
+const asset = (p) => {
+  const u = new URL(p, HERE);
+  if (VERSION && /^[0-9a-f]{1,64}$/.test(VERSION)) u.searchParams.set('v', VERSION);
+  return u.href;
+};
 
 // ---------------------------------------------------------------- texts
 

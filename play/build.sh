@@ -17,9 +17,9 @@ WEIGHTS_SHA256=3a4699a530b1cf85b16e5f28a169cfa446b85dd3ee0ad149569b60433eba2859
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/dist"}
 
-sha256() {
-  if command -v sha256sum > /dev/null; then sha256sum "$1" | cut -d' ' -f1
-  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+sha256() { # FILE, or standard input without one
+  if command -v sha256sum > /dev/null; then sha256sum ${1:+"$1"} | cut -d' ' -f1
+  else shasum -a 256 ${1:+"$1"} | cut -d' ' -f1; fi
 }
 
 cargo build --release --quiet --manifest-path "$here/Cargo.toml" -p skat-wasm \
@@ -53,4 +53,14 @@ else
   if [ "${REQUIRE_WEIGHTS:-0}" = 1 ]; then exit 1; fi
 fi
 
-echo "play page bundle in $out"
+# The bundle's version: a hash of its files. skat-site links play.js?v=VERSION
+# and the page passes it on to every file it loads, so that after a deploy a
+# browser never mixes cached files of two versions.
+version=$(cd "$out" && for f in play.js worker.js play.css skat.wasm stammtisch.bin cards/*.svg; do
+  if [ -f "$f" ]; then echo "$f $(sha256 "$f")"; fi
+done | sha256 | cut -c1-16)
+echo "$version" > "$out/VERSION"
+sed -e "s|\"play.css\"|\"play.css?v=$version\"|" -e "s|\"play.js\"|\"play.js?v=$version\"|" \
+  "$here/web/index.html" > "$out/index.html"
+
+echo "play page bundle in $out (version $version)"

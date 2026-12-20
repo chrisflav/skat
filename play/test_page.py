@@ -1,13 +1,15 @@
 """Browser test of the play page: plays whole games in Chrome through the page itself.
 
     pip install playwright==1.66.1
-    python test_page.py BUNDLE_DIR [--require-net]
+    python test_page.py BUNDLE_DIR [--require-net] [--page game.html]
 
 Serves BUNDLE_DIR (the output of build.sh / web/build.py) on localhost and drives the
 installed Google Chrome (Playwright channel "chrome", no browser download): a game with the
 setup heuristic in German, a game as declarer with own trumps and discard in English, every
 bot as an opponent, the score sheet and replaying a deal from its link. Fails on any page
-error or console error. With --require-net the network bot (stammtisch) must be offered.
+error, console error or failed request (except /favicon.ico) and, for a built bundle, if a
+file is loaded without the bundle's version. With --require-net the network bot (stammtisch)
+must be offered.
 """
 
 import argparse
@@ -63,14 +65,24 @@ def main():
     ap.add_argument("bundle")
     ap.add_argument("--require-net", action="store_true")
     ap.add_argument("--channel", default="chrome", help="Playwright browser channel")
+    ap.add_argument("--page", default="", help="page under BUNDLE_DIR (e.g. game.html of a built site)")
     a = ap.parse_args()
     httpd, url = serve(a.bundle)
+    url += a.page
     errors = []
     with sync_playwright() as p:
         browser = p.chromium.launch(channel=a.channel, headless=True)
         page = browser.new_page(viewport={"width": 1200, "height": 900}, locale="de-DE")
         page.on("pageerror", lambda e: errors.append(f"page error: {e}"))
-        page.on("console", lambda m: m.type == "error" and errors.append(f"console: {m.text}"))
+        # failed loads are reported by URL below (the console message has none)
+        page.on("console", lambda m: m.type == "error" and not m.text.startswith("Failed to load resource")
+                and errors.append(f"console: {m.text}"))
+        # the leaderboard's pages have no favicon: the browser's request for it may fail
+        page.on("response", lambda r: r.status >= 400 and not r.url.endswith("/favicon.ico")
+                and errors.append(f"HTTP {r.status}: {r.url}"))
+        page.on("requestfailed", lambda r: errors.append(f"request failed: {r.url}"))
+        requests = []
+        page.on("request", lambda r: requests.append(r.url))
 
         # 1. German (from the browser), the heuristic's setup, Forehand
         page.goto(url + "#seed=12345&seat=0")
@@ -130,6 +142,17 @@ def main():
 
         browser.close()
     httpd.shutdown()
+
+    # with a versioned play.js (built bundle), every file of the bundle carries the version
+    from urllib.parse import parse_qs, urlparse
+    def v_of(u):
+        return parse_qs(urlparse(u).query).get("v", [None])[0]
+    script = [u for u in requests if urlparse(u).path.endswith("/play.js")]
+    version = v_of(script[0]) if script else None
+    if version:
+        files = [u for u in requests if urlparse(u).path.endswith((".wasm", ".bin", "worker.js", ".svg"))]
+        check(files and all(v_of(u) == version for u in files),
+              f"every bundle file loaded with version {version} ({len(files)} requests)")
     check(not errors, f"no page or console errors {errors}")
 
 

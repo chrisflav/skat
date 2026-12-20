@@ -24,16 +24,23 @@ function ask(req) {
   }
 }
 
+// the bundle's version (worker.js?v=HASH), passed on to the engine and the weights
+const version = new URL(self.location.href).searchParams.get('v');
+function asset(p) {
+  const u = new URL(p, new URL('.', self.location.href));
+  if (version && /^[0-9a-f]{1,64}$/.test(version)) u.searchParams.set('v', version);
+  return u;
+}
+
 async function load() {
-  const base = new URL('.', self.location.href);
-  const wasm = await fetch(new URL('skat.wasm', base));
+  const wasm = await fetch(asset('skat.wasm'));
   if (!wasm.ok) throw new Error(`skat.wasm: HTTP ${wasm.status}`);
   const { instance } = await WebAssembly.instantiate(await wasm.arrayBuffer(), {});
   engine = instance.exports;
   // the network of "stammtisch" is optional: without it the other bots still play
   let net = false;
   try {
-    const w = await fetch(new URL('stammtisch.bin', base));
+    const w = await fetch(asset('stammtisch.bin'));
     if (w.ok) {
       const bytes = new Uint8Array(await w.arrayBuffer());
       const p = put(bytes);

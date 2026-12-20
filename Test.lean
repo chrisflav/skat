@@ -904,6 +904,9 @@ def testSite : TestM Unit := do
   let game := file "game.html"
   check "site: game page mounts the play bundle" (has game "id=\"skat-play\"" &&
     has game "src=\"play/play.js\"" && has game "href=\"play/play.css\"" && has game "<noscript>")
+  check "site: game page links the bundle's version" (has (gamePage "0123abcdef") "src=\"play/play.js?v=0123abcdef\"" &&
+    has (gamePage "0123abcdef") "href=\"play/play.css?v=0123abcdef\"" &&
+    !has (gamePage "x\"><script>") "?v=" && !has (gamePage "") "?v=")
   check "site: game page in the navigation" (has index "href=\"game.html\">Play a game</a>" &&
     has (file "submissions/house.html") "href=\"../game.html\"")
   check "site: leagues" (["id=\"open\"", "id=\"play\"", "id=\"bidding\"", "id=\"full\""].all (has index))

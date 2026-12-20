@@ -67,7 +67,12 @@ def main (args : List String) : IO UInt32 := do
     | .error err => IO.eprintln s!"skipping {e.fileName}: {err}"
   let methods ← IO.FS.readFile o.methods
   let out : System.FilePath := out
-  for (path, content) in generate o.repo runs methods do
+  -- the bundle's version (play/build.sh), for the links of game.html
+  let versionFile := (o.play : System.FilePath) / "VERSION"
+  let playVersion ← if ← versionFile.pathExists then
+      pure ((← IO.FS.readFile versionFile).foldl (fun acc c => if c.isWhitespace then acc else acc.push c) "")
+    else pure ""
+  for (path, content) in generate o.repo runs methods playVersion do
     let f := out / path
     if let some d := f.parent then IO.FS.createDirAll d
     IO.FS.writeFile f content

@@ -732,12 +732,21 @@ def leaguePage (runs : Array Run) (l : String) : String :=
 /-- The methods page: `body` is an HTML fragment (`docs/site/methods.html`). -/
 def methodsPage (body : String) : String := page "" "Methods" body
 
+/-- A version of the play page bundle (`play/VERSION`, a hash of its files): 1 to 64 lower-case
+hex digits. -/
+def isBundleVersion (v : String) : Bool :=
+  1 ≤ v.length && v.length ≤ 64 && v.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
+
 /-- The play page: a mount point for the bundle in `play/` (`play.js` draws the table and
-translates the page; without JavaScript or the bundle the fallback text stays). -/
-def gamePage : String := page "" "Play Skat" "<link rel=\"stylesheet\" href=\"play/play.css\">
+translates the page; without JavaScript or the bundle the fallback text stays). With the
+bundle's `version`, the links carry `?v=VERSION`, which `play.js` passes on to every file it
+loads: after a deploy, browsers never mix cached files of two versions. -/
+def gamePage (version : String := "") : String :=
+  let q := if isBundleVersion version then s!"?v={version}" else ""
+  page "" "Play Skat" s!"<link rel=\"stylesheet\" href=\"play/play.css{q}\">
 <div id=\"skat-play\"><p class=\"muted\">Loading the game … · Das Spiel wird geladen …</p>
 <noscript><p>The game needs JavaScript. · Das Spiel braucht JavaScript.</p></noscript></div>
-<script type=\"module\" src=\"play/play.js\"></script>
+<script type=\"module\" src=\"play/play.js{q}\"></script>
 "
 
 /-- Is this a valid run file name (`[A-Za-z0-9._-]+.json`)? -/
@@ -754,13 +763,14 @@ def sortRuns (runs : Array Run) : Array Run :=
 Every file of the site: path and content. `runs` in any order; `methods` is the
 HTML fragment of the methods page.
 -/
-def generate (repoUrl : String) (runs : Array Run) (methods : String) : Array (String × String) :=
+def generate (repoUrl : String) (runs : Array Run) (methods : String) (playVersion : String := "") :
+    Array (String × String) :=
   let runs := sortRuns (runs.filter (validRunFile ·.file))
   let names := runs.foldl (fun acc r => (submissionsOf r.json).foldl (fun acc s =>
     let n := str (get s ["name"])
     if validName n && !acc.contains n then acc.push n else acc) acc) #[]
   #[("index.html", indexPage repoUrl runs), ("runs.html", runsPage runs),
-    ("methods.html", methodsPage methods), ("game.html", gamePage), ("style.css", css), ("sort.js", sortJs),
+    ("methods.html", methodsPage methods), ("game.html", gamePage playVersion), ("style.css", css), ("sort.js", sortJs),
     ("data/runs.json", (Json.arr (runs.map (Json.str ·.file))).compress ++ "\n")] ++
   #["play", "bidding", "full"].map (fun l => (s!"leagues/{l}.html", leaguePage runs l)) ++
   names.map fun n => (s!"submissions/{n}.html", submissionPage repoUrl runs n)
