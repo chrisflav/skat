@@ -1,0 +1,8 @@
+[package]
+name = "skat-core"
+description = "Skat card-play engine: cards, rules, game state and scoring."
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]

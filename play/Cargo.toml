@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/skat-core", "crates/league-bot", "crates/skat-wasm"]
+
+[workspace.package]
+rust-version = "1.83"
+edition = "2021"
+version = "0.1.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

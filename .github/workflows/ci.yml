@@ -61,6 +61,12 @@ jobs:
             --path tests/assets/submission --json results.json --markdown results.md
           cat results.md >> "$GITHUB_STEP_SUMMARY"
 
+      # The bundle of the play page (game.html), for the site preview.
+      - name: Play page bundle
+        run: |
+          rustup target add wasm32-unknown-unknown
+          REQUIRE_WEIGHTS=1 play/build.sh
+
       # The website, from the results of the smoke run.
       - name: Leaderboard site
         run: |
@@ -68,6 +74,8 @@ jobs:
           cp results.json "$RUNNER_TEMP/runs/smoke.json"
           .lake/build/bin/skat-site --runs "$RUNNER_TEMP/runs" --out "$RUNNER_TEMP/site"
           test -s "$RUNNER_TEMP/site/index.html"
+          test -s "$RUNNER_TEMP/site/game.html"
+          test -s "$RUNNER_TEMP/site/play/skat.wasm" && test -s "$RUNNER_TEMP/site/play/stammtisch.bin"
 
       # The Leaderboard workflow's fetch of the published history, against a
       # local web server.
@@ -112,6 +120,37 @@ jobs:
               --path examples/house --path examples/random-python --json "parallel-$p.json" > /dev/null
           done
           python3 -I scripts/compare_results.py parallel-1.json parallel-3.json
+
+  # The play page's Rust workspace (play/): formatting, lints, the oldest
+  # supported Rust, the tests (with the network's weights, which build.sh
+  # fetches and checks first) and the WebAssembly build.
+  play:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Toolchains
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add wasm32-unknown-unknown
+          rustup toolchain install 1.83 --profile minimal
+
+      - name: Formatting and lints
+        working-directory: play
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo +1.83 check --all-targets
+
+      - name: Bundle
+        run: REQUIRE_WEIGHTS=1 play/build.sh
+
+      - name: Tests
+        working-directory: play
+        run: cargo test --release
 
   # The sandbox with real Docker: the example submissions are built into images
   # and run in containers, the probe checks the isolation from inside, and a

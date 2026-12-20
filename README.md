@@ -21,7 +21,7 @@ lake test         # skat-test
 | `skat-bench` | solver benchmark; the checksum must not change when the solver is optimized |
 | `skat-eval` | replay and evaluation against ISS game records, export of training data (`scripts/train.py`) |
 | `skat-league` | the harness of the engine leaderboard: leagues, conformance, tournaments and their ratings |
-| `skat-site` | the leaderboard website, generated from the harness's results |
+| `skat-site` | the leaderboard website, generated from the harness's results, with a page to play against bots in the browser (`game.html`, built from [`play/`](play)) |
 | `reference-solver`, `skat-house` | the leaderboard entries of this repository (`examples/`) |
 
 The library lives in `Skat/`: cards and rules (`Card`, `Rules`, `Contract`, `State`), the engine

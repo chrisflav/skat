@@ -224,6 +224,15 @@ jobs:
           cp "$RUNNER_TEMP"/new/*.json "$RUNNER_TEMP/runs/"
           ls "$RUNNER_TEMP/runs"
 
+      # The play page (game.html): the engine and bots as WebAssembly, built
+      # from play/ of this repository (no submission code); the network's
+      # weights are a release asset pinned by its SHA-256 (play/build.sh).
+      # skat-site copies play/dist to play/ of the site.
+      - name: Build the play page
+        run: |
+          rustup target add wasm32-unknown-unknown
+          REQUIRE_WEIGHTS=1 play/build.sh
+
       - name: Build the site
         run: |
           .lake/build/bin/skat-site --runs "$RUNNER_TEMP/runs" --out "$RUNNER_TEMP/site" \
