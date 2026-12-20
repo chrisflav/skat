@@ -1,0 +1,13 @@
+[package]
+name = "skat-wasm"
+description = "The engine and our bots for the browser: one human against two bots (WebAssembly, JSON in/out)."
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+skat-core = { path = "../skat-core" }
+league-bot = { path = "../league-bot" }

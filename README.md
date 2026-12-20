@@ -21,7 +21,7 @@ lake test         # skat-test
 | `skat-bench` | solver benchmark; the checksum must not change when the solver is optimized |
 | `skat-eval` | replay and evaluation against ISS game records, export of training data (`scripts/train.py`) |
 | `skat-league` | the harness of the engine leaderboard: leagues, conformance, tournaments and their ratings |
-| `skat-site` | the leaderboard website, generated from the harness's results |
+| `skat-site` | the leaderboard website, generated from the harness's results, with a page to play against bots in the browser (`game.html`, built from [`play/`](play)) |
 | `reference-solver`, `skat-house` | the leaderboard entries of this repository (`examples/`) |
 
 The library lives in `Skat/`: cards and rules (`Card`, `Rules`, `Contract`, `State`), the engine
@@ -252,7 +252,7 @@ site shows them on its league pages.
   merges to the same results as in one piece, and a job with real
   Docker that runs the examples, `tests/sandbox-probe` and `tests/memory-hog` in the sandbox.
 - **`leaderboard.yml`** (weekly, every push to `master` that changes more than documentation,
-  which includes the registry, and by hand) runs the tournament: the `plan` job, which runs no
+  the site generator or the play page, which includes the registry, and by hand) runs the tournament: the `plan` job, which runs no
   submission code, fetches the last tournament from the site and plans the deals and shards
   (`skat-league plan`); one `league` job per shard (a matrix, at most 345 minutes each, below
   the 6 hours of GitHub Actions) runs every registry entry in the sandbox (`contents: read`, no
@@ -272,6 +272,13 @@ site shows them on its league pages.
   days. Runs never overlap: a run waits for the one in progress. While
   one waits, a newer push replaces it (GitHub keeps at most one pending run per concurrency group),
   so that commit is never run on its own; the next run includes its changes anyway.
+- **`site.yml`** (pushes to `master` that change the site generator, `docs/site/` or the play
+  page `play/`, after every Leaderboard run, and by hand) rebuilds and deploys the site without a
+  tournament: it builds the play page (`play/build.sh`), fetches the published history as above
+  and builds the site from the latest `master` (after a Leaderboard run too, which deploys the
+  code it started with). Its deploys and the Leaderboard's wait for each other (concurrency group
+  `pages-deploy`), and it does not deploy if the published history grew after it fetched it, so it
+  never drops new results. It runs no submission code.
 - **`submission-pr.yml`** (pull requests that change `submissions.toml`): finds the added and
   bumped entries (`skat-league changed --base`), runs the conformance suite and short leagues for
   them in the sandbox (downloading their assets in the same job, which holds no token) and

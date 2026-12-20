@@ -17,13 +17,16 @@ options:
   --out DIR       output directory
   --repo URL      this repository, for links to in-repo submissions
                   (default https://github.com/chrisflav/skat)
-  --methods FILE  HTML fragment of the methods page (default docs/site/methods.html)"
+  --methods FILE  HTML fragment of the methods page (default docs/site/methods.html)
+  --play DIR      bundle of the play page (play/build.sh), copied to OUT/play/
+                  (default play/dist; skipped with a warning if missing)"
 
 structure Options where
   runs : Option String := none
   out : Option String := none
   repo : String := "https://github.com/chrisflav/skat"
   methods : String := "docs/site/methods.html"
+  play : String := "play/dist"
 
 def parse : List String → Options → Except String Options
   | [], o => .ok o
@@ -31,7 +34,20 @@ def parse : List String → Options → Except String Options
   | "--out" :: v :: rest, o => parse rest { o with out := some v }
   | "--repo" :: v :: rest, o => parse rest { o with repo := v }
   | "--methods" :: v :: rest, o => parse rest { o with methods := v }
+  | "--play" :: v :: rest, o => parse rest { o with play := v }
   | f :: _, _ => .error s!"unknown or incomplete option {f}"
+
+/-- Copies the directory `src` into `dst`, recursively; returns the number of files. -/
+partial def copyDir (src dst : System.FilePath) : IO Nat := do
+  IO.FS.createDirAll dst
+  let mut n := 0
+  for e in ← src.readDir do
+    if ← e.path.isDir then
+      n := n + (← copyDir e.path (dst / e.fileName))
+    else
+      IO.FS.writeBinFile (dst / e.fileName) (← IO.FS.readBinFile e.path)
+      n := n + 1
+  return n
 
 def main (args : List String) : IO UInt32 := do
   let o ← match parse args {} with
@@ -51,12 +67,23 @@ def main (args : List String) : IO UInt32 := do
     | .error err => IO.eprintln s!"skipping {e.fileName}: {err}"
   let methods ← IO.FS.readFile o.methods
   let out : System.FilePath := out
-  for (path, content) in generate o.repo runs methods do
+  -- the bundle's version (play/build.sh), for the links of game.html
+  let versionFile := (o.play : System.FilePath) / "VERSION"
+  let playVersion ← if ← versionFile.pathExists then
+      pure ((← IO.FS.readFile versionFile).foldl (fun acc c => if c.isWhitespace then acc else acc.push c) "")
+    else pure ""
+  for (path, content) in generate o.repo runs methods playVersion do
     let f := out / path
     if let some d := f.parent then IO.FS.createDirAll d
     IO.FS.writeFile f content
   IO.FS.createDirAll (out / "data" / "runs")
   for r in runs do
     IO.FS.writeFile (out / "data" / "runs" / r.file) (r.json.pretty ++ "\n")
+  let play : System.FilePath := o.play
+  if ← play.isDir then
+    let n ← copyDir play (out / "play")
+    IO.println s!"copied the play page bundle ({n} files) to {out / "play"}"
+  else
+    IO.eprintln s!"warning: no play page bundle at {play}: game.html will not work"
   IO.println s!"wrote the site of {runs.size} runs to {out}"
   return 0

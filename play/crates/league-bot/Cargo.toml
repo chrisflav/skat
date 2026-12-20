@@ -1,0 +1,9 @@
+[package]
+name = "league-bot"
+description = "Our bots (rule bot V4, human-imitation net) speaking the Skat engine leaderboard protocol."
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+skat-core = { path = "../skat-core" }

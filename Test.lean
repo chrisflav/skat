@@ -894,13 +894,21 @@ def testSite : TestM Unit := do
   let file (p : String) : String := ((files.find? (·.1 == p)).map (·.2)).getD ""
   let index := file "index.html"
   let all := String.join (files.toList.map (·.2))
-  check "site: pages" (["index.html", "runs.html", "methods.html", "style.css", "sort.js",
+  check "site: pages" (["index.html", "runs.html", "methods.html", "game.html", "style.css", "sort.js",
     "data/runs.json", "submissions/house.html", "submissions/evil.html",
     "submissions/random-python.html"].all fun p => files.any (·.1 == p))
   check "site: only safe file names" (files.all fun (p, _) => !has p ".." && !p.startsWith "/")
   check "site: runs in date order, invalid names skipped"
     (file "data/runs.json" == "[\"2026-12-01-3b4553b.json\",\"2026-12-19-ea95d0b.json\"]\n")
   check "site: methods" (has (file "methods.html") "<p>METHODS</p>")
+  let game := file "game.html"
+  check "site: game page mounts the play bundle" (has game "id=\"skat-play\"" &&
+    has game "src=\"play/play.js\"" && has game "href=\"play/play.css\"" && has game "<noscript>")
+  check "site: game page links the bundle's version" (has (gamePage "0123abcdef") "src=\"play/play.js?v=0123abcdef\"" &&
+    has (gamePage "0123abcdef") "href=\"play/play.css?v=0123abcdef\"" &&
+    !has (gamePage "x\"><script>") "?v=" && !has (gamePage "") "?v=")
+  check "site: game page in the navigation" (has index "href=\"game.html\">Play a game</a>" &&
+    has (file "submissions/house.html") "href=\"../game.html\"")
   check "site: leagues" (["id=\"open\"", "id=\"play\"", "id=\"bidding\"", "id=\"full\""].all (has index))
   check "site: the latest run" (has index "2026-12-19T21:15:09Z" && !has index "2026-12-01T10:00:00Z")
   check "site: strength with standard error" (has index "-22.11</span> ± 0")
