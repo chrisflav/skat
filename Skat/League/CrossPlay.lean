@@ -17,35 +17,48 @@ defends next to every partner. The pair matches of the tournament are among
 these games, so the pair ratings can be computed from the same games
 (`pairStrata`) and compared.
 
-**Model.** For a game of deal `d` with declarer `x` and defenders `y` and `z`,
-let `m` be the declarer's **margin**: the Seeger-Fabian points of the declarer
-minus those of one defender (both defenders score the same). Then
+Every run fits two models to the same games. Both have a fixed effect per
+deal and game type, which absorbs the cards as in a duplicate match, so only
+the differences between the games of a deal count. Both have the house agent
+at 0. For a game with declarer `x` and defenders `y` and `z`:
 
-`m = μ d + dec x - def y - def z - [y = z] · self y + ε`
+**Win model** (listed first). The declarer's chance to win is
 
-* `μ d`, a fixed effect per deal and game type, absorbs the cards (as in a
-  duplicate match), so only the differences between the games of a deal count;
-* `dec x`: how much more margin `x` makes as declarer than the house agent;
-* `def y`: how much margin `y` takes off the declarer as one of the defenders,
-  next to any partner, more than the house agent;
-* `self y`: how much margin two copies of `y` take off the declarer on top of
-  `2 · def y`, the part of the defence that needs a partner that is a copy.
-  It holds every departure from additivity of two copies, not only shared
-  conventions: a game can be lost only once, so two weak defenders cost less
-  than twice one (a random player's bonus is large and positive). Between
-  engines of similar strength it mostly measures the conventions.
+`logit P(win) = μ d + dec x - def y - def z - [y = z] · self y`
 
-The house agent has `dec 0 = def 0 = 0`. The self-partner bonuses are
-identified with at least three participants (the bonus of the house agent then
-follows from the mixed pairs of defenders). With fewer, the house agent's bonus
-is fixed at 0 as well and the result says so (`house_self_fixed`). **Overall**
-is `(dec + 2 · def) / 3`: margin per seat-game better than the house agent,
-with foreign partners, as a participant declares in a third of its seats.
+* `dec x`: how much better `x` wins as declarer than the house agent;
+* `def y`: how much `y` lowers the declarer's chances as one of the
+  defenders, next to any partner;
+* `self y`: how much two copies of `y` lower them on top of `2 · def y`, the
+  part of the defence that needs a partner that is a copy (shared conventions).
 
-The coefficients are the least-squares fit of all games, the deal effects taken
-out by subtracting every deal's means (`dealNormal`). The uncertainty comes from
-the same seeded bootstrap over deals as the tournament's ratings: the deals of
-every game type are resampled with replacement and the model is fitted again.
+The logit scale saturates: a game can be lost only once, so two weak defenders
+cost less than twice one in points, which a points model with a self term
+mistakes for a self-partner bonus (a random player's comes out large). On the
+logit scale it does not. The self-partner bonuses are identified with at least
+three participants (from the mixed pairs of defenders); with fewer, the house
+agent's bonus is fixed at 0 as well and the result says so (`house_self_fixed`). Deals the declarer wins (or loses)
+in every lineup tell nothing and are left out (`informative_deals`). The fit is
+the maximum likelihood by Newton's method, the deal effects eliminated by the
+Schur complement (`fitWin`). It does not exist when a participant always wins
+or always loses (few deals); then the win model reports that instead.
+
+**Points model.** The declarer's **margin** `m`, the Seeger-Fabian points of
+the declarer minus those of one defender (both defenders score the same), is
+
+`m = μ d + dec x - def y - def z + ε`
+
+with `dec` and `def` in margin points per game, fitted by least squares with
+every deal's means taken out (`dealNormal`). It has no self-partner term for the
+reason above. The tournament's pair ratings (points per seat-game) are computed
+from the pair games among the same games (`pairStrata`) for comparison and
+reported with the win model.
+
+In both models **overall** is `(dec + 2 · def) / 3`, as a participant declares
+in a third of its seats: better than the house agent, with foreign partners.
+The uncertainty comes from the same seeded bootstrap over deals as the
+tournament's ratings: the deals of every game type are resampled with
+replacement and both models are fitted again.
 -/
 
 namespace Skat.League.CrossPlay
@@ -109,16 +122,213 @@ def strata (games : Array String) (ps : Array Tournament.Participant) : Array (S
 def lineups (ms : Array Nat) : Array (Array Nat) :=
   ms.flatMap fun a => ms.flatMap fun b => ms.map fun c => #[a, b, c]
 
-/-! ## The model -/
+/-! ## Bootstrap -/
 
-/-- The columns of a game: `dec k` at `k`, `def k` at `n + k`, `self k` at `2n + k`. -/
+/-- A rating with the bootstrap replicates of it. -/
+def rated (point : Float) (reps : Array Float) : Rating.Rated :=
+  let xs := reps.qsort (· < ·)
+  if xs.isEmpty then { rating := point, stderr := 0.0, lo := point, hi := point }
+  else { rating := point, stderr := Rating.stdDev xs, lo := Rating.quantile xs 0.025
+         hi := Rating.quantile xs 0.975 }
+
+/-- Coefficients by column: `dec k` at `k`, `def k` at `n + k` and (win model) `self k` at
+`2n + k`; `none` for a participant without games. -/
+abbrev Coefs := Array (Option Float)
+
+def overallOf (n : Nat) (c : Coefs) (k : Nat) : Option Float := do
+  let d ← (c[k]?).join
+  let f ← (c[n + k]?).join
+  return (d + 2.0 * f) / 3.0
+
+/-- The components of every participant: declarer, defender, self-partner bonus, overall. -/
+structure Components where
+  dec : Option Rating.Rated
+  dfn : Option Rating.Rated
+  self : Option Rating.Rated
+  overall : Option Rating.Rated
+deriving Inhabited
+
+/-- Bootstrap weights: the deals of every stratum resampled with replacement, as multiplicities. -/
+def resampleWeights (sizes : Array Nat) (g : Rng) : Array (Array Float) × Rng := Id.run do
+  let mut g := g
+  let mut out := #[]
+  for size in sizes do
+    let mut w := Array.replicate size 0.0
+    for _ in [0:size] do
+      let (k, g') := g.below (max 1 size)
+      g := g'
+      w := w.modify k (· + 1.0)
+    out := out.push w
+  return (out, g)
+
+/-- The point estimates with the intervals of `boot` refits on resampled deals (seeded). -/
+def bootstrap (n : Nat) (sizes : Array Nat) (point : Coefs) (refit : Array (Array Float) → Option Coefs)
+    (boot seed : Nat) : Array Components := Id.run do
+  let cols := point.size
+  let mut reps : Array (Array Float) := Array.replicate (cols + n) #[]
+  let mut g := Rng.ofSeed seed
+  for _ in [0:boot] do
+    let (w, g') := resampleWeights sizes g
+    g := g'
+    let some c := refit w | continue
+    for col in [0:cols] do
+      if let some x := c[col]! then reps := reps.modify col (·.push x)
+    for k in [0:n] do
+      if let some x := overallOf n c k then reps := reps.modify (cols + k) (·.push x)
+  let comp (col : Nat) : Option Rating.Rated :=
+    if col < cols then point[col]!.map (rated · reps[col]!) else none
+  return (List.range n).toArray.map fun k =>
+    { dec := comp k, dfn := comp (n + k), self := comp (2 * n + k)
+      overall := (overallOf n point k).map (rated · reps[cols + k]!) }
+
+/-- The result of a model with its bootstrap. -/
+structure Result where
+  components : Array Components
+  games : Nat
+  /-- Win model: the house agent's self-partner bonus is fixed at 0. -/
+  houseSelfFixed : Bool := false
+  /-- Win model: deals with both won and lost games. -/
+  informativeDeals : Nat := 0
+  /-- Points model: standard deviation of the residuals. -/
+  residualSd : Float := 0.0
+deriving Inhabited
+
+/-! ## Win model -/
+
+/-- Did the declarer win? (A won game scores at least 50, a lost one at most -50.) -/
+def GameOut.won (g : GameOut) : Bool := g.points[g.declarer]! > 0
+
+/-- The games of a deal with the same declarer and (unordered) defenders, and the declarer's wins. -/
+structure Cell where
+  x : Nat
+  y : Nat
+  z : Nat
+  games : Float
+  wins : Float
+deriving Inhabited, Repr
+
+def dealCells (gs : Array GameOut) : Array Cell := Id.run do
+  let mut out : Array Cell := #[]
+  for g in gs do
+    let (y0, z0) := g.defenders
+    let (y, z) := (min y0 z0, max y0 z0)
+    let w := if g.won then 1.0 else 0.0
+    match out.findIdx? fun c => c.x == g.decl && c.y == y && c.z == z with
+    | some i => out := out.modify i fun c => { c with games := c.games + 1.0, wins := c.wins + w }
+    | none => out := out.push { x := g.decl, y, z, games := 1.0, wins := w }
+  return out
+
+/-- Did the declarer both win and lose games of the deal? Only then does it tell anything. -/
+def informative (cs : Array Cell) : Bool :=
+  let w := cs.foldl (fun a c => a + c.wins) 0.0
+  let n := cs.foldl (fun a c => a + c.games) 0.0
+  w > 0.0 && w < n
+
+/-- The columns of a cell with their values. -/
+def Cell.columns (n : Nat) (c : Cell) : Array (Nat × Float) :=
+  #[(c.x, 1.0), (n + c.y, -1.0), (n + c.z, -1.0)] ++ (if c.y == c.z then #[(2 * n + c.y, -1.0)] else #[])
+
+def sigmoid (t : Float) : Float := 1.0 / (1.0 + Float.exp (-t))
+
+/-- The anchors of the win model: the house agent's `dec` and `def`, with `houseSelf` its `self`. -/
+def winFixed (n : Nat) (houseSelf : Bool) : Array Nat :=
+  if houseSelf then #[0, n, 2 * n] else #[0, n]
+
+/--
+Maximum likelihood of the win model: deals weighted by `w` (0 leaves a deal out;
+uninformative deals are left out anyway), the columns `fixed` at 0. Newton's
+method with the deal effects eliminated by the Schur complement, steps capped at
+±3. `none` if the system is singular or does not converge, as when the maximum
+likelihood does not exist because a participant always wins or always loses
+(separation, in small samples); a prior would make up a number there.
+-/
+def fitWin (n : Nat) (deals : Array (Array Cell)) (w : Array Float) (fixed : Array Nat) : Option Coefs := Id.run do
+  let m := 3 * n
+  let w := (deals.zip w).map fun (cs, x) => if informative cs then x else 0.0
+  let mut used := Array.replicate m false
+  for (cs, x) in deals.zip w do
+    if x == 0.0 then continue
+    for c in cs do
+      for (k, _) in c.columns n do used := used.set! k true
+  let free := (List.range m).toArray.filter fun c => !fixed.contains c && used[c]!
+  let pos : Array (Option Nat) := (List.range m).toArray.map fun c => free.findIdx? (· == c)
+  let p := free.size
+  let clip (t : Float) : Float := max (-3.0) (min 3.0 t)
+  let mut beta := Array.replicate m 0.0
+  let mut mu := deals.map fun cs =>
+    let wins := cs.foldl (fun a c => a + c.wins) 0.0
+    let games := cs.foldl (fun a c => a + c.games) 0.0
+    let q := max 0.01 (min 0.99 (wins / max 1.0 games))
+    Float.log (q / (1.0 - q))
+  for _ in [0:100] do
+    let mut a := Array.replicate p (Array.replicate p 0.0)
+    let mut b := Array.replicate p 0.0
+    let mut gd := Array.replicate deals.size 0.0
+    let mut hd := Array.replicate deals.size 0.0
+    let mut hdb : Array (Array Float) := Array.replicate deals.size (Array.replicate p 0.0)
+    for d in [0:deals.size] do
+      let wd := w[d]!
+      if wd == 0.0 then continue
+      for c in deals[d]! do
+        let cols := c.columns n
+        let q := sigmoid (mu[d]! + cols.foldl (fun acc (k, v) => acc + v * beta[k]!) 0.0)
+        let g := wd * (c.wins - c.games * q)
+        let h := wd * c.games * q * (1.0 - q)
+        gd := gd.modify d (· + g)
+        hd := hd.modify d (· + h)
+        for (k, v) in cols do
+          let some i := pos[k]! | continue
+          b := b.modify i (· + v * g)
+          hdb := hdb.modify d fun r => r.modify i (· + v * h)
+          for (l, u) in cols do
+            let some j := pos[l]! | continue
+            a := a.modify i fun r => r.modify j (· + v * u * h)
+    for d in [0:deals.size] do
+      let h := hd[d]!
+      if h ≤ 1e-12 then continue
+      let r := hdb[d]!
+      a := (a.zip r).map fun (row, ri) => (row.zip r).map fun (x, rj) => x - ri * rj / h
+      b := (b.zip r).map fun (x, ri) => x - ri * gd[d]! / h
+    let some step := Rating.solve a b | return none
+    let step := step.map clip
+    let mut delta := 0.0
+    for i in [0:p] do
+      beta := beta.modify free[i]! (· + step[i]!)
+      delta := max delta step[i]!.abs
+    for d in [0:deals.size] do
+      let h := hd[d]!
+      if h ≤ 1e-12 then continue
+      let dm := clip ((gd[d]! - (hdb[d]!.zip step).foldl (fun acc (x, s) => acc + x * s) 0.0) / h)
+      mu := mu.modify d (· + dm)
+      delta := max delta dm.abs
+    if beta.any (·.abs > 30.0) then return none
+    if delta < 1e-9 then
+      return some ((List.range m).toArray.map fun c =>
+        if fixed.contains c then some 0.0 else pos[c]!.map fun _ => beta[c]!)
+  return none
+
+/-- The win model on the deals of every stratum (`strata[s][d]`: the cells of deal `d`). -/
+def rateWin (n : Nat) (strata : Array (Array (Array Cell))) (boot seed : Nat) : Option Result := do
+  let deals := strata.flatten
+  let ones := strata.map (·.map fun _ => 1.0)
+  -- with fewer than three participants the house agent's bonus is not identified
+  let players := ((deals.filter informative).flatMap (·.map (·.x))).toList.eraseDups.length
+  let houseSelf := players < 3
+  let point ← fitWin n deals ones.flatten (winFixed n houseSelf)
+  let refit (w : Array (Array Float)) := fitWin n deals w.flatten (winFixed n houseSelf)
+  return { components := bootstrap n (strata.map (·.size)) point refit boot seed
+           games := (deals.foldl (fun (a : Float) (cs : Array Cell) => a + cs.foldl (fun a c => a + c.games) 0.0) 0.0).toUInt64.toNat
+           houseSelfFixed := houseSelf, informativeDeals := (deals.filter informative).size }
+
+/-! ## Points model -/
+
+/-- The columns of a game in the points model: `dec k` at `k`, `def k` at `n + k`. -/
 def features (n : Nat) (g : GameOut) : Array Float := Id.run do
   let (y, z) := g.defenders
-  let mut x := Array.replicate (3 * n) 0.0
+  let mut x := Array.replicate (2 * n) 0.0
   x := x.modify g.decl (· + 1.0)
   x := x.modify (n + y) (· - 1.0)
   x := x.modify (n + z) (· - 1.0)
-  if y == z then x := x.modify (2 * n + y) (· - 1.0)
   return x
 
 /-- The normal equations of some games: `XᵀX`, `Xᵀy`, `yᵀy` and the number of games. -/
@@ -133,14 +343,15 @@ deriving Inhabited
 def Normal.zero (m : Nat) : Normal :=
   { a := Array.replicate m (Array.replicate m 0.0), b := Array.replicate m 0.0 }
 
-def Normal.add (p q : Normal) : Normal :=
-  { a := (p.a.zip q.a).map fun (r, s) => (r.zip s).map fun (x, y) => x + y
-    b := (p.b.zip q.b).map fun (x, y) => x + y
-    yy := p.yy + q.yy, games := p.games + q.games, deals := p.deals + q.deals }
+/-- `p + w · q` (the counts of `q` added once). -/
+def Normal.addScaled (p q : Normal) (w : Float := 1.0) : Normal :=
+  { a := (p.a.zip q.a).map fun (r, s) => (r.zip s).map fun (x, y) => x + w * y
+    b := (p.b.zip q.b).map fun (x, y) => x + w * y
+    yy := p.yy + w * q.yy, games := p.games + q.games, deals := p.deals + q.deals }
 
 /-- The normal equations of the games of one deal, with the deal's means taken out. -/
 def dealNormal (n : Nat) (gs : Array GameOut) : Normal := Id.run do
-  let m := 3 * n
+  let m := 2 * n
   let xs := gs.map (features n)
   let ys := gs.map (·.margin)
   let k := (max 1 gs.size).toFloat
@@ -156,94 +367,34 @@ def dealNormal (n : Nat) (gs : Array GameOut) : Normal := Id.run do
       yy := out.yy + dy * dy, games := out.games + 1 }
   return out
 
-/--
-Least squares with the columns `fixed` at 0; `none` if the system is singular.
-Columns without data (a participant that never played) are `none`.
--/
-def solveNormal (n : Nat) (t : Normal) (fixed : Array Nat) : Option (Array (Option Float)) := do
-  let m := 3 * n
-  let free := (List.range m).toArray.filter fun c => !fixed.contains c && t.a[c]![c]! > 1e-9
+/-- Least squares, the house agent's columns at 0; `none` if singular. -/
+def solveNormal (n : Nat) (t : Normal) : Option Coefs := do
+  let fixed := #[0, n]
+  let free := (List.range (2 * n)).toArray.filter fun c => !fixed.contains c && t.a[c]![c]! > 1e-9
   let x ← Rating.solve (free.map fun r => free.map fun c => t.a[r]![c]!) (free.map (t.b[·]!))
-  return (List.range m).toArray.map fun c =>
+  return (List.range (2 * n)).toArray.map fun c =>
     if fixed.contains c then some 0.0 else (free.findIdx? (· == c)).map (x[·]!)
 
-/-- The anchors: the house agent's `dec` and `def`, and with `houseSelf` its `self`. -/
-def fixedColumns (n : Nat) (houseSelf : Bool) : Array Nat :=
-  if houseSelf then #[0, n, 2 * n] else #[0, n]
-
-/-- The coefficients and whether the house agent's self-partner bonus had to be fixed. -/
-def fit (n : Nat) (t : Normal) : Option (Array (Option Float) × Bool) :=
-  match solveNormal n t (fixedColumns n false) with
-  | some c => some (c, false)
-  | none => (solveNormal n t (fixedColumns n true)).map (·, true)
-
 /-- Standard deviation of the residuals (deal effects and coefficients fitted). -/
-def residualSd (t : Normal) (coef : Array (Option Float)) : Float :=
+def residualSd (n : Nat) (t : Normal) (coef : Coefs) : Float :=
   let beta := coef.map (·.getD 0.0)
-  let params := (coef.filter (·.isSome)).size
+  let params := (coef.filter (·.isSome)).size - 2
   let ab := t.a.map fun row => (row.zip beta).foldl (fun acc (r, x) => acc + r * x) 0.0
   let quad := (beta.zip ab).foldl (fun acc (x, y) => acc + x * y) 0.0
   let lin := (beta.zip t.b).foldl (fun acc (x, y) => acc + x * y) 0.0
   let rss := max 0.0 (t.yy - 2.0 * lin + quad)
   let dof := t.games - t.deals - params
-  if dof == 0 then 0.0 else Float.sqrt (rss / dof.toFloat)
+  if dof == 0 || n == 0 then 0.0 else Float.sqrt (rss / dof.toFloat)
 
-/-- A rating with the bootstrap replicates of it. -/
-def rated (point : Float) (reps : Array Float) : Rating.Rated :=
-  let xs := reps.qsort (· < ·)
-  if xs.isEmpty then { rating := point, stderr := 0.0, lo := point, hi := point }
-  else { rating := point, stderr := Rating.stdDev xs, lo := Rating.quantile xs 0.025
-         hi := Rating.quantile xs 0.975 }
-
-/-- The components of every participant: declarer, defender, self-partner bonus, overall. -/
-structure Components where
-  dec : Option Rating.Rated
-  dfn : Option Rating.Rated
-  self : Option Rating.Rated
-  overall : Option Rating.Rated
-deriving Inhabited
-
-/-- The result of a fit with its bootstrap. -/
-structure Result where
-  components : Array Components
-  houseSelfFixed : Bool
-  residualSd : Float
-  games : Nat
-deriving Inhabited
-
-/--
-Fit the deals of every stratum (`strata[s][d]`, the normal equations of deal `d`)
-and bootstrap them, `boot` replicates seeded by `seed`.
--/
-def rate (n : Nat) (strata : Array (Array Normal)) (boot seed : Nat) : Option Result := do
-  let total := strata.foldl (fun t ds => ds.foldl Normal.add t) (Normal.zero (3 * n))
-  let (point, houseSelf) ← fit n total
-  let fixed := fixedColumns n houseSelf
-  let overallOf (c : Array (Option Float)) (k : Nat) : Option Float := do
-    let d ← c[k]!
-    let f ← c[n + k]!
-    return (d + 2.0 * f) / 3.0
-  -- replicates: 3n columns, then n overall ratings
-  let mut reps : Array (Array Float) := Array.replicate (4 * n) #[]
-  let mut g := Rng.ofSeed seed
-  for _ in [0:boot] do
-    let mut t := Normal.zero (3 * n)
-    for ds in strata do
-      for _ in [0:ds.size] do
-        let (k, g') := g.below (max 1 ds.size)
-        g := g'
-        t := t.add ds[k]!
-    let some c := solveNormal n t fixed | continue
-    for col in [0:3 * n] do
-      if let some x := c[col]! then reps := reps.modify col (·.push x)
-    for k in [0:n] do
-      if let some x := overallOf c k then reps := reps.modify (3 * n + k) (·.push x)
-  let comp (col : Nat) : Option Rating.Rated := point[col]!.map (rated · reps[col]!)
-  let components := (List.range n).toArray.map fun k =>
-    { dec := comp k, dfn := comp (n + k), self := comp (2 * n + k)
-      overall := (overallOf point k).map (rated · reps[3 * n + k]!) }
-  return { components, houseSelfFixed := houseSelf, residualSd := residualSd total point
-           games := total.games }
+/-- The points model on the deals of every stratum (`strata[s][d]`: the normal equations of deal `d`). -/
+def ratePoints (n : Nat) (strata : Array (Array Normal)) (boot seed : Nat) : Option Result := do
+  let sum (w : Array (Array Float)) : Normal :=
+    (strata.zip w).foldl (init := Normal.zero (2 * n)) fun t (ds, ws) =>
+      (ds.zip ws).foldl (init := t) fun t (d, x) => if x == 0.0 then t else t.addScaled d x
+  let total := sum (strata.map (·.map fun _ => 1.0))
+  let point ← solveNormal n total
+  return { components := bootstrap n (strata.map (·.size)) point (fun w => solveNormal n (sum w)) boot seed
+           games := total.games, residualSd := residualSd n total point }
 
 /-! ## The pair ratings of the same games -/
 
@@ -280,7 +431,7 @@ def ratedJson (r : Option Rating.Rated) : Json :=
       ("ci_low", Lean.toJson (round2 r.lo)), ("ci_high", Lean.toJson (round2 r.hi))]
   | none => .null
 
-/-- Ratings of the participants from the games of the given strata. -/
+/-- Ratings of the participants from the games of the given strata, in both models. -/
 def ratingsJson (s : Settings) (names : Array String) (sts : Array (String × Array Nat))
     (gs : Array GameOut) (seed : Nat) : Json := Id.run do
   let n := names.size
@@ -288,19 +439,29 @@ def ratingsJson (s : Settings) (names : Array String) (sts : Array (String × Ar
     (List.range s.deals).toArray.filterMap fun i =>
       let d := gs.filter fun g => g.stratum == st && g.deal == i
       if d.isEmpty then none else some d
-  let normals := deals.map (·.map (dealNormal n))
   let pairs := Rating.rate n (pairStrata (sts.map (·.2)) deals) s.boot (seed + 1)
-  let some r := rate n normals s.boot seed
-    | return Json.mkObj [("error", Json.str "the model cannot be fitted to these games")]
   let played (k : Nat) : Nat := gs.foldl (fun acc g => if g.seats.contains k then acc + 1 else acc) 0
-  let rows := (List.range n).toArray.filterMap fun k =>
-    if played k == 0 then none else
-    let c := r.components[k]!
-    some (Json.mkObj [("name", Json.str names[k]!), ("games", Lean.toJson (played k)),
-      ("pair", ratedJson (pairs[k]?.join)), ("declarer", ratedJson c.dec), ("defender", ratedJson c.dfn),
-      ("self_partner", ratedJson c.self), ("overall", ratedJson c.overall)])
-  return Json.mkObj [("ratings", Json.arr rows), ("games", Lean.toJson r.games),
-    ("residual_sd", Lean.toJson (round2 r.residualSd)), ("house_self_fixed", Lean.toJson r.houseSelfFixed)]
+  let rows (r : Result) (extra : Nat → List (String × Json)) : Json :=
+    Json.arr ((List.range n).toArray.filterMap fun k =>
+      if played k == 0 then none else
+      let c := r.components[k]!
+      some (Json.mkObj ([("name", Json.str names[k]!), ("games", Lean.toJson (played k)),
+        ("overall", ratedJson c.overall), ("declarer", ratedJson c.dec), ("defender", ratedJson c.dfn)] ++
+        extra k)))
+  let failed := Json.mkObj [("error", Json.str "the model cannot be fitted to these games")]
+  let win := match rateWin n (deals.map (·.map dealCells)) s.boot seed with
+    | some r => Json.mkObj [("ratings", rows r fun k => [("self_partner", ratedJson r.components[k]!.self),
+          ("pair", ratedJson (pairs[k]?.join))]),
+        ("informative_deals", Lean.toJson r.informativeDeals),
+        ("house_self_fixed", Lean.toJson r.houseSelfFixed)]
+    | none => Json.mkObj [("error", Json.str
+        "no finite estimate: a participant always wins or always loses in these games (too few deals)")]
+  let points := match ratePoints n (deals.map (·.map (dealNormal n))) s.boot (seed + 2) with
+    | some r => Json.mkObj [("ratings", rows r fun _ => []),
+        ("residual_sd", Lean.toJson (round2 r.residualSd))]
+    | none => failed
+  return Json.mkObj [("games", Lean.toJson (gs.filter fun g => sts.any (·.1 == g.stratum)).size),
+    ("deals", Lean.toJson (deals.foldl (fun a ds => a + ds.size) 0)), ("win", win), ("points", points)]
 
 /-- The results of a cross-play run: ratings pooled and by game type, and every game. -/
 def report (s : Settings) (names : Array String) (sts : Array (String × Array Nat))
@@ -314,7 +475,7 @@ def report (s : Settings) (names : Array String) (sts : Array (String × Array N
     ("ratings", ratingsJson s names sts gs seed),
     ("by_game", if sts.size ≤ 1 then Json.mkObj [] else
       Json.mkObj (sts.toList.map fun (st, ms) =>
-        (st, ratingsJson s names #[(st, ms)] gs (seed + 2 + (Tournament.fnv st).toNat % 1000000)))),
+        (st, ratingsJson s names #[(st, ms)] gs (seed + 3 + (Tournament.fnv st).toNat % 1000000)))),
     ("game_records", Json.arr (gs.map (·.json)))]
 
 /-! ## Running -/

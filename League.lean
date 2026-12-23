@@ -69,7 +69,8 @@ commands:
   merge         merge the shards of a tournament (--shards DIR) into results with ratings
   plan          deals per league and shards of a tournament, from the last one (--previous)
   crossplay     the play league with every assignment of the participants to the seats:
-                declarer, defender and self-partner ratings (prototype)
+                declarer and defender ratings by win/loss (with self-partner bonuses)
+                and by Seeger-Fabian points (prototype)
   play          play against two engines in the browser (see docs/play.md)
 
 Registry entries are built and run in containers (--sandbox docker, the default
@@ -720,25 +721,39 @@ def conformanceCmd (o : Options) : IO UInt32 := do
 
 /-! ## Cross-play -/
 
-/-- The cross-play ratings as a Markdown table. -/
+/-- The cross-play ratings as Markdown tables: the win model, then the points model. -/
 def crossplayMarkdown (res : Json) : String := Id.run do
   let cell (r : Json) : String :=
     if r == .null then "–" else s!"{fmt (get r ["rating"])} [{fmt (get r ["ci_low"])}, {fmt (get r ["ci_high"])}]"
-  let part (title : String) (rs : Json) : String :=
-    let rows := match get rs ["ratings"] with | .arr xs => xs | _ => #[]
-    let sorted := rows.qsort fun a b =>
+  let rowsOf (m : Json) : Array Json :=
+    let rows := match get m ["ratings"] with | .arr xs => xs | _ => #[]
+    rows.qsort fun a b =>
       Tournament.floatOf (get a ["overall", "rating"]) > Tournament.floatOf (get b ["overall", "rating"])
-    let fixed := if get rs ["house_self_fixed"] == .bool true then
+  let failed (m : Json) : Option String := match get m ["error"] with
+    | .str e => some s!"\n\n{e}."
+    | _ => none
+  let part (title : String) (rs : Json) : String :=
+    let win := get rs ["win"]
+    let points := get rs ["points"]
+    let fixed := if get win ["house_self_fixed"] == .bool true then
       " The house agent's self-partner bonus is fixed at 0 (fewer than three participants)." else ""
-    s!"\n\n### {title}\n\n{fmt (get rs ["games"])} games, residual s.d. {fmt (get rs ["residual_sd"])}.{fixed}\n\n" ++
+    let winPart := (failed win).getD <|
+      s!"\n\nWin/loss (logit of the declarer's winning chance), {fmt (get win ["informative_deals"])} " ++
+      s!"informative deals.{fixed} Pair rating: the tournament's rating (points per seat-game).\n\n" ++
       table ["Participant", "Overall", "Declarer", "Defender", "Self-partner bonus", "Pair rating", "Games"]
-        (sorted.map fun r => [fmt (get r ["name"]), cell (get r ["overall"]), cell (get r ["declarer"]),
+        ((rowsOf win).map fun r => [fmt (get r ["name"]), cell (get r ["overall"]), cell (get r ["declarer"]),
           cell (get r ["defender"]), cell (get r ["self_partner"]), cell (get r ["pair"]), fmt (get r ["games"])])
+    let pointsPart := (failed points).getD <|
+      s!"\n\nSeeger-Fabian margin (declarer minus a defender) per game, residual s.d. " ++
+      s!"{fmt (get points ["residual_sd"])}.\n\n" ++
+      table ["Participant", "Overall", "Declarer", "Defender", "Games"]
+        ((rowsOf points).map fun r => [fmt (get r ["name"]), cell (get r ["overall"]), cell (get r ["declarer"]),
+          cell (get r ["defender"]), fmt (get r ["games"])])
+    s!"\n\n### {title}\n\n{fmt (get rs ["deals"])} deals, {fmt (get rs ["games"])} games." ++ winPart ++ pointsPart
   let mut out := s!"## Cross-play: play league\n\n{fmt (get res ["config", "deals"])} deals per game type, " ++
-    "each with every assignment of the participants to the seats. Overall, declarer, defender and " ++
-    "self-partner bonus: the declarer's margin (Seeger-Fabian points of the declarer minus a defender) " ++
-    "per game better than the house agent (see `Skat/League/CrossPlay.lean`); the pair rating is the " ++
-    "tournament's rating (points per seat-game) from the pair games among them. 95% bootstrap intervals over deals."
+    "each with every assignment of the participants to the seats. Ratings are better than the house agent " ++
+    "(see `Skat/League/CrossPlay.lean`), with 95% bootstrap intervals over deals; 0.1 on the logit scale " ++
+    "is about 2 percentage points of winning chance at 75%."
   out := out ++ part "All game types" (get res ["ratings"])
   match get res ["by_game"] with
   | .obj kvs => for (st, rs) in kvs.toList do out := out ++ part st rs

@@ -1075,51 +1075,79 @@ end Ratings
 section CrossPlay
 open Skat.League Skat.League.CrossPlay
 
-/-- Games of every lineup of `n` participants on `deals` deals whose margins follow the model
-exactly: declarer `dec x`, defenders `def y + def z`, copies `self y`, deal `7 d - 3`. -/
-def modelGames (n deals : Nat) (dec dfn self : Array Int) : Array GameOut := Id.run do
+/-- Games of every lineup of `n` participants on `deals` deals whose margins follow the points
+model exactly: declarer `dec x`, defenders `def y + def z`, deal `7 d - 3`. -/
+def modelGames (n deals : Nat) (dec dfn : Array Int) : Array GameOut := Id.run do
   let mut out := #[]
   for d in [0:deals] do
     for lu in lineups ((List.range n).toArray) do
       let decl := d % 3
       let g0 : GameOut := { stratum := "suit", deal := d, seats := lu, declarer := decl, points := #[0, 0, 0] }
       let (y, z) := g0.defenders
-      let m := (7 * d : Int) - 3 + dec[g0.decl]! - dfn[y]! - dfn[z]! - (if y == z then self[y]! else 0)
+      let m := (7 * d : Int) - 3 + dec[g0.decl]! - dfn[y]! - dfn[z]!
       out := out.push { g0 with points := (#[0, 0, 0] : Array Int).set! decl m }
   return out
 
-def normalsOf (n : Nat) (gs : Array GameOut) : Array (Array Normal) :=
-  #[(gs.map (·.deal)).toList.eraseDups.toArray.map fun d => dealNormal n (gs.filter (·.deal == d))]
+/-- Cells of every lineup class with `big` games each and the expected share of wins under the
+win model: deal effect `0.3 d - 0.5`. -/
+def modelCells (n deals : Nat) (dec dfn self : Array Float) (big : Float := 1.0e6) : Array (Array Cell) :=
+  (List.range deals).toArray.map fun d => Id.run do
+    let mut cs := #[]
+    for x in [0:n] do
+      for y in [0:n] do
+        for z in [y:n] do
+          let eta := 0.3 * d.toFloat - 0.5 + dec[x]! - dfn[y]! - dfn[z]! - (if y == z then self[y]! else 0.0)
+          cs := cs.push { x, y, z, games := big, wins := (big * sigmoid eta).round }
+    return cs
 
 def testCrossPlay : TestM Unit := do
   let lus := lineups #[0, 1, 2]
   check "crossplay: every lineup" (lus.size == 27 && lus.contains #[0, 0, 0] && lus.contains #[2, 1, 0]
     && lus.toList.eraseDups.length == 27)
-  -- the model is recovered exactly from games that follow it
+  let near2 (xs : Array Float) (ys : Array Float) (eps : Float) : Bool :=
+    xs.size == ys.size && (xs.zip ys).all fun (x, y) => (x - y).abs < eps
+  let got (r : Result) (f : Components → Option Rating.Rated) : Array Float :=
+    r.components.map fun c => ((f c).map (·.rating)).getD 1000.0
+  -- points model: recovered exactly, no self-partner term
   let dec : Array Int := #[0, 10, -5, 3]
   let dfn : Array Int := #[0, 4, -2, 6]
-  let self : Array Int := #[1, 0, 8, -3]
-  let gs := modelGames 4 5 dec dfn self
-  match rate 4 (normalsOf 4 gs) 50 1 with
-  | none => check "crossplay: model fitted" false
+  let gs := modelGames 4 5 dec dfn
+  let normals := #[(List.range 5).toArray.map fun d => dealNormal 4 (gs.filter (·.deal == d))]
+  match ratePoints 4 normals 50 1 with
+  | none => check "crossplay: points model fitted" false
   | some r =>
-    let got (f : Components → Option Rating.Rated) : Array Float :=
-      r.components.map fun c => ((f c).map (·.rating)).getD 1000.0
-    let same (xs : Array Float) (ys : Array Int) : Bool :=
-      (xs.zip ys).all fun (x, y) => (x - Float.ofInt y).abs < 1e-6
-    check "crossplay: declarer ratings" (same (got (·.dec)) dec) s!"{got (·.dec)}"
-    check "crossplay: defender ratings" (same (got (·.dfn)) dfn) s!"{got (·.dfn)}"
-    check "crossplay: self-partner bonuses, the house agent's too" (same (got (·.self)) self && !r.houseSelfFixed)
-      s!"{got (·.self)}"
-    check "crossplay: overall" (((r.components[1]!.overall).map (·.rating)).any fun x => (x - 6.0).abs < 1e-6)
-    check "crossplay: no residuals" (r.residualSd < 1e-6 && r.games == 5 * 64) s!"{r.residualSd}"
-    check "crossplay: exact data, no uncertainty" (r.components.all fun c => c.self.any (·.stderr < 1e-6))
+    check "crossplay: points declarer" (near2 (got r (·.dec)) (dec.map Float.ofInt) 1e-6) s!"{got r (·.dec)}"
+    check "crossplay: points defender" (near2 (got r (·.dfn)) (dfn.map Float.ofInt) 1e-6) s!"{got r (·.dfn)}"
+    check "crossplay: points overall" (near2 (got r (·.overall)) #[0.0, 6.0, -3.0, 5.0] 1e-6)
+    check "crossplay: points model has no self-partner term" (r.components.all (·.self.isNone))
+    check "crossplay: points, no residuals" (r.residualSd < 1e-6 && r.games == 5 * 64) s!"{r.residualSd}"
+    check "crossplay: exact data, no uncertainty" (r.components.all fun c => c.dec.any (·.stderr < 1e-6))
+  -- win model: the maximum likelihood of expected counts is the truth, the house agent's bonus too
+  let wdec := #[0.0, 0.8, -0.5, 0.2]
+  let wdfn := #[0.0, 0.3, -0.6, 0.4]
+  let wself := #[0.2, -0.1, 0.5, 0.0]
+  let cells := modelCells 4 6 wdec wdfn wself
+  match rateWin 4 #[cells] 20 1 with
+  | none => check "crossplay: win model fitted" false
+  | some r =>
+    check "crossplay: win declarer" (near2 (got r (·.dec)) wdec 0.01) s!"{got r (·.dec)}"
+    check "crossplay: win defender" (near2 (got r (·.dfn)) wdfn 0.01) s!"{got r (·.dfn)}"
+    check "crossplay: win self-partner bonuses" (near2 (got r (·.self)) wself 0.01 && !r.houseSelfFixed)
+      s!"{got r (·.self)}"
+    check "crossplay: win informative deals" (r.informativeDeals == 6)
+  -- a deal the declarer always wins tells nothing
+  let sure : Array Cell := cells[0]!.map fun c => { c with wins := c.games }
+  let all := cells.push sure
+  let a := fitWin 4 cells (cells.map fun _ => 1.0) (winFixed 4 false)
+  let b := fitWin 4 all (all.map fun _ => 1.0) (winFixed 4 false)
+  let flat (c : Option Coefs) : Array Float := (c.getD #[]).map (·.getD 0.0)
+  check "crossplay: uninformative deals are left out" (a.isSome && near2 (flat a) (flat b) 1e-9)
   -- two participants: the house agent's bonus cannot be told from the deals and is fixed at 0
-  let gs2 := modelGames 2 4 #[0, 5] #[0, 2] #[0, 3]
-  match rate 2 (normalsOf 2 gs2) 20 1 with
+  match rateWin 2 #[modelCells 2 4 #[0.0, 0.5] #[0.0, 0.2] #[0.0, 0.3]] 10 1 with
   | none => check "crossplay: two participants fitted" false
   | some r => check "crossplay: two participants fix the house agent's bonus" (r.houseSelfFixed &&
-      (r.components[1]!.self.any fun x => (x.rating - 3.0).abs < 1e-6))
+      (r.components[1]!.self.any fun x => (x.rating - 0.3).abs < 0.01))
+  let gs2 := modelGames 2 4 #[0, 5] #[0, 2]
   -- the pair match within a deal: one alone against two copies of the other, in all seats
   let deal0 := gs2.filter (·.deal == 0)
   let manual : Float := Id.run do
@@ -1146,8 +1174,27 @@ def testCrossPlay : TestM Unit := do
   check "crossplay: one declarer seat per deal" ((games.map (·.declarer)).toList.eraseDups.length == 1)
   check "crossplay: games are reproducible" (games == again)
   let res := report s (ps.map (·.name)) sts games
-  check "crossplay: report" ((Tournament.arrOf (Tournament.get res ["ratings", "ratings"])).size == 3 &&
+  let rowsOf (res : Lean.Json) (m : String) := Tournament.arrOf (Tournament.get res ["ratings", m, "ratings"])
+  let winErr := Tournament.get res ["ratings", "win", "error"]
+  check "crossplay: report has both models" ((rowsOf res "points").size == 3 &&
+    ((rowsOf res "win").size == 3 || winErr != .null) &&
     (Tournament.arrOf (Tournament.get res ["game_records"])).size == 27) (res.compress.take 300).toString
+  -- random wins and losses on 30 deals: both models have finite estimates
+  let mut g := Rng.ofSeed 11
+  let mut coin : Array GameOut := #[]
+  for d in [0:30] do
+    for lu in lineups #[0, 1, 2] do
+      let (k, g') := g.below 2
+      g := g'
+      let pts : Array Int := if k == 0 then #[0, 0, 0] else #[40, 40, 40]
+      coin := coin.push { stratum := "suit", deal := d, seats := lu, declarer := d % 3
+                          points := pts.set! (d % 3) (if k == 0 then 72 else -122) }
+  let res2 := report { s with deals := 30 } (ps.map (·.name)) sts coin
+  check "crossplay: both models fitted" ((rowsOf res2 "win").size == 3 && (rowsOf res2 "points").size == 3)
+    (res2.compress.take 300).toString
+  check "crossplay: self-partner bonus and pair rating only with the win model"
+    ((rowsOf res2 "win").all (fun r => Tournament.get r ["self_partner"] != .null && Tournament.get r ["pair"] != .null) &&
+     (rowsOf res2 "points").all (fun r => Tournament.get r ["self_partner"] == .null && Tournament.get r ["pair"] == .null))
 end CrossPlay
 
 section Shards

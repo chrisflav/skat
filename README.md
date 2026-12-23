@@ -111,11 +111,14 @@ page of the website explains the statistics.
 the pair matches cannot: in them a participant always defends next to a copy of itself, so
 conventions that only copies of an engine share (as self-play can teach) count as skill. Cross-play
 plays every deal of the play league with every assignment of the participants to the three seats
-(`n³` games per deal, copies included) and fits, with a fixed effect per deal, the declarer's margin
-as `dec x − def y − def z`, minus a **self-partner bonus** `self y` when both defenders are copies
-of `y`. It reports per participant a declarer and a defender rating, the self-partner bonus, an
-overall rating with foreign partners, and for comparison the tournament's pair rating from the pair
-games among them, all with 95% intervals from a bootstrap over deals:
+(`n³` games per deal, copies included) and fits two models with a fixed effect per deal. The
+**win model**, logit of the declarer's winning chance `dec x − def y − def z`, minus a
+**self-partner bonus** `self y` when both defenders are copies of `y`, reported with the
+tournament's pair rating from the pair games among them for comparison. The **points model**,
+the declarer's Seeger-Fabian margin `dec x − def y − def z`, has no self-partner term: a game can
+be lost only once, so two weak defenders cost less than twice one in points, which would look like
+a bonus. Both give declarer, defender and overall ratings with foreign partners, with 95% intervals
+from a bootstrap over deals:
 
 ```sh
 .lake/build/bin/skat-league crossplay --path ../engine-a --path ../engine-b --games suit --deals 200 --parallel 8
