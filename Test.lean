@@ -3,6 +3,7 @@ import Skat.League.Manifest
 import Skat.League.Client
 import Skat.League.Site
 import Skat.League.Tournament
+import Skat.League.CrossPlay
 import Skat.League.Assets
 import Skat.League.Sandbox
 import Skat.League.Play
@@ -1071,6 +1072,167 @@ def testRatings : TestM Unit := do
   check "histogram: median within 6%" ((h.quantile 0.5 - 0.25).abs < 0.015 && h.count == 5)
 end Ratings
 
+section CrossPlay
+open Skat.League Skat.League.CrossPlay
+
+/-- Games of every lineup of `n` participants on `deals` deals whose margins follow the points
+model exactly: declarer `dec x`, defenders `def y + def z`, deal `7 d - 3`. -/
+def modelGames (n deals : Nat) (dec dfn : Array Int) : Array GameOut := Id.run do
+  let mut out := #[]
+  for d in [0:deals] do
+    for lu in lineups ((List.range n).toArray) do
+      let decl := d % 3
+      let g0 : GameOut := { stratum := "suit", deal := d, seats := lu, declarer := decl, points := #[0, 0, 0] }
+      let (y, z) := g0.defenders
+      let m := (7 * d : Int) - 3 + dec[g0.decl]! - dfn[y]! - dfn[z]!
+      out := out.push { g0 with points := (#[0, 0, 0] : Array Int).set! decl m }
+  return out
+
+/-- Cells of every lineup class with `big` games each and the expected share of wins under the
+win model: deal effect `0.3 d - 0.5`. -/
+def modelCells (n deals : Nat) (dec dfn self : Array Float) (big : Float := 1.0e6) : Array (Array Cell) :=
+  (List.range deals).toArray.map fun d => Id.run do
+    let mut cs := #[]
+    for x in [0:n] do
+      for y in [0:n] do
+        for z in [y:n] do
+          let eta := 0.3 * d.toFloat - 0.5 + dec[x]! - dfn[y]! - dfn[z]! - (if y == z then self[y]! else 0.0)
+          cs := cs.push { x, y, z, games := big, wins := (big * sigmoid eta).round }
+    return cs
+
+def testCrossPlay : TestM Unit := do
+  let lus := lineups #[0, 1, 2]
+  check "crossplay: every lineup" (lus.size == 27 && lus.contains #[0, 0, 0] && lus.contains #[2, 1, 0]
+    && lus.toList.eraseDups.length == 27)
+  let near2 (xs : Array Float) (ys : Array Float) (eps : Float) : Bool :=
+    xs.size == ys.size && (xs.zip ys).all fun (x, y) => (x - y).abs < eps
+  let got (r : Result) (f : Components → Option Rating.Rated) : Array Float :=
+    r.components.map fun c => ((f c).map (·.rating)).getD 1000.0
+  -- points model: recovered exactly, no self-partner term
+  let dec : Array Int := #[0, 10, -5, 3]
+  let dfn : Array Int := #[0, 4, -2, 6]
+  let gs := modelGames 4 5 dec dfn
+  let normals := #[(List.range 5).toArray.map fun d => dealNormal 4 (gs.filter (·.deal == d))]
+  match ratePoints 4 normals 50 1 with
+  | none => check "crossplay: points model fitted" false
+  | some r =>
+    check "crossplay: points declarer" (near2 (got r (·.dec)) (dec.map Float.ofInt) 1e-6) s!"{got r (·.dec)}"
+    check "crossplay: points defender" (near2 (got r (·.dfn)) (dfn.map Float.ofInt) 1e-6) s!"{got r (·.dfn)}"
+    check "crossplay: points overall" (near2 (got r (·.overall)) #[0.0, 6.0, -3.0, 5.0] 1e-6)
+    check "crossplay: points model has no self-partner term" (r.components.all (·.self.isNone))
+    check "crossplay: points, no residuals" (r.residualSd < 1e-6 && r.games == 5 * 64) s!"{r.residualSd}"
+    check "crossplay: exact data, no uncertainty" (r.components.all fun c => c.dec.any (·.stderr < 1e-6))
+  -- win model: the maximum likelihood of expected counts is the truth, the house agent's bonus too
+  let wdec := #[0.0, 0.8, -0.5, 0.2]
+  let wdfn := #[0.0, 0.3, -0.6, 0.4]
+  let wself := #[0.2, -0.1, 0.5, 0.0]
+  let cells := modelCells 4 6 wdec wdfn wself
+  match rateWin 4 #[cells] 20 1 with
+  | none => check "crossplay: win model fitted" false
+  | some r =>
+    check "crossplay: win declarer" (near2 (got r (·.dec)) wdec 0.01) s!"{got r (·.dec)}"
+    check "crossplay: win defender" (near2 (got r (·.dfn)) wdfn 0.01) s!"{got r (·.dfn)}"
+    check "crossplay: win self-partner bonuses" (near2 (got r (·.self)) wself 0.01 && !r.houseSelfFixed)
+      s!"{got r (·.self)}"
+    check "crossplay: win informative deals" (r.informativeDeals == 6)
+  -- a deal the declarer always wins tells nothing
+  let sure : Array Cell := cells[0]!.map fun c => { c with wins := c.games }
+  let all := cells.push sure
+  let a := fitWin 4 cells (cells.map fun _ => 1.0) (winFixed 4 false)
+  let b := fitWin 4 all (all.map fun _ => 1.0) (winFixed 4 false)
+  let flat (c : Option Coefs) : Array Float := (c.getD #[]).map (·.getD 0.0)
+  check "crossplay: uninformative deals are left out" (a.isSome && near2 (flat a) (flat b) 1e-9)
+  -- two participants: the house agent's bonus cannot be told from the deals and is fixed at 0
+  match rateWin 2 #[modelCells 2 4 #[0.0, 0.5] #[0.0, 0.2] #[0.0, 0.3]] 10 1 with
+  | none => check "crossplay: two participants fitted" false
+  | some r => check "crossplay: two participants fix the house agent's bonus" (r.houseSelfFixed &&
+      (r.components[1]!.self.any fun x => (x.rating - 0.3).abs < 0.01))
+  let gs2 := modelGames 2 4 #[0, 5] #[0, 2]
+  -- the pair match within a deal: one alone against two copies of the other, in all seats
+  let deal0 := gs2.filter (·.deal == 0)
+  let manual : Float := Id.run do
+    let mut p1 : Int := 0
+    let mut p0 : Int := 0
+    for g in deal0 do
+      if g.seats.contains 0 && g.seats.contains 1 then
+        for (s, x) in g.seats.zip g.points do
+          if s == 1 then p1 := p1 + x else p0 := p0 + x
+    return (Float.ofInt p1 - Float.ofInt p0) / 9.0
+  check "crossplay: pair difference as in the tournament" ((pairDiff deal0 1 0).any (near · manual))
+    s!"{pairDiff deal0 1 0} vs {manual}"
+  check "crossplay: pair difference needs all six games" (pairDiff (deal0.extract 0 5) 1 0).isNone
+  -- a real run: three built-in agents on one deal, every lineup, reproducible
+  let ps : Array Tournament.Participant :=
+    #[{ name := Tournament.houseName, hello := none }, { name := "first", hello := none },
+      { name := "random", hello := none }]
+  let factory (k : Nat) : IO AgentFactory := pure <|
+    if k == 0 then AI.houseAgent else if k == 1 then AI.simpleAgent "first" .firstLegal else AI.simpleAgent "random" .random
+  let s : Settings := { games := #["suit"], deals := 1, seed := 3, boot := 50, records := true }
+  let (plans, games) ← run s ps factory 1
+  let (_, again) ← run s ps factory 1
+  check "crossplay: n³ games per deal" (games.size == 27 && plans.size == 1 && plans[0]!.members == #[0, 1, 2]
+    && plannedGames plans 1 == 27)
+  check "crossplay: one declarer seat per deal" ((games.map (·.declarer)).toList.eraseDups.length == 1)
+  check "crossplay: games are reproducible" (games == again)
+  let res := report s (ps.map (·.name)) plans games
+  let rowsOf (res : Lean.Json) (m : String) (path : List String := ["ratings"]) :=
+    Tournament.arrOf (Tournament.get res (path ++ [m, "ratings"]))
+  let winErr := Tournament.get res ["ratings", "win", "error"]
+  check "crossplay: report has both models" ((rowsOf res "points").size == 3 &&
+    ((rowsOf res "win").size == 3 || winErr != .null) &&
+    (Tournament.arrOf (Tournament.get res ["game_records"])).size == 27) (res.compress.take 300).toString
+  check "crossplay: game records only on request"
+    (Tournament.get (report { s with records := false } (ps.map (·.name)) plans games) ["game_records"] == .null)
+  -- random wins and losses: suit with three participants, null without the third
+  let mut g := Rng.ofSeed 11
+  let mut coin : Array GameOut := #[]
+  for (st, ms) in [("suit", #[0, 1, 2]), ("null", #[0, 1])] do
+    for d in [0:30] do
+      for lu in lineups ms do
+        let (k, g') := g.below 2
+        g := g'
+        let pts : Array Int := if k == 0 then #[0, 0, 0] else #[40, 40, 40]
+        coin := coin.push { stratum := st, deal := d, seats := lu, declarer := d % 3
+                            points := pts.set! (d % 3) (if k == 0 then 72 else -122) }
+  let plans2 : Array Plan := #[{ name := "suit", pattern := default, members := #[0, 1, 2] },
+    { name := "null", pattern := default, members := #[0, 1] }]
+  let res2 := report { s with deals := 30, games := #["suit", "null"] } (ps.map (·.name)) plans2 coin
+  check "crossplay: both models fitted" ((rowsOf res2 "win").size == 3 && (rowsOf res2 "points").size == 3)
+    (res2.compress.take 300).toString
+  check "crossplay: self-partner bonus and pair rating only with the win model"
+    ((rowsOf res2 "win").all (fun r => Tournament.get r ["self_partner"] != .null && Tournament.get r ["pair"] != .null) &&
+     (rowsOf res2 "points").all (fun r => Tournament.get r ["self_partner"] == .null && Tournament.get r ["pair"] == .null))
+  -- by game type: only the participants of that game type, with their games of it
+  let gamesOf (rows : Array Lean.Json) : List (String × Nat) :=
+    (rows.map fun r => (Tournament.strOf (Tournament.get r ["name"]), Tournament.natOf (Tournament.get r ["games"]))).toList
+  let nullRows := rowsOf res2 "points" ["by_game", "null"]
+  check "crossplay: a game type lists only its participants, with its games"
+    (gamesOf nullRows == [(Tournament.houseName, 7 * 30), ("first", 7 * 30)] &&
+     Tournament.natOf (Tournament.get res2 ["by_game", "null", "games"]) == 8 * 30) (toString (gamesOf nullRows))
+  check "crossplay: pooled games per participant"
+    (gamesOf (rowsOf res2 "points") == [(Tournament.houseName, (19 + 7) * 30), ("first", (19 + 7) * 30),
+      ("random", 19 * 30)]) (toString (gamesOf (rowsOf res2 "points")))
+  -- game types: only participants that support all of the pattern, whatever their order
+  let hello (name : String) (pats : Array String) : Hello :=
+    { protocol := 1, name, capabilities := #["play"], games := pats, patterns := pats.filterMap Protocol.patternOf? }
+  let part (name : String) (pats : Array String) : Tournament.Participant := { name, hello := some (hello name pats) }
+  let house : Tournament.Participant := { name := Tournament.houseName, hello := none }
+  let subs := #[part "full" #["suit"], part "clubs" #["clubs"], part "plain" #["suit-plain"], part "null" #["null"]]
+  let membersOf (ps : Array Tournament.Participant) (g : String) : List String × List String :=
+    match (strata #[g] ps)[0]? with
+    | some p => ((p.members.map (ps[·]!.name)).qsort (· < ·) |>.toList, (p.leftOut.map (ps[·]!.name)).toList)
+    | none => ([], [])
+  let fwd := #[house] ++ subs
+  let bwd := #[house] ++ subs.reverse
+  check "crossplay: participants of a game type support all of its pattern"
+    (membersOf fwd "suit" == (["full", Tournament.houseName, "plain"], ["clubs"])) (toString (membersOf fwd "suit"))
+  check "crossplay: participants do not depend on their order"
+    (membersOf fwd "suit" == membersOf bwd "suit" && membersOf fwd "clubs" == membersOf bwd "clubs" &&
+     (membersOf fwd "clubs").1.length == 4) s!"{membersOf bwd "suit"} {membersOf fwd "clubs"}"
+  check "crossplay: a game type nobody else plays is left out" ((strata #["grand"] fwd).isEmpty)
+  check "crossplay: unknown game names" (unknownGames #["suit", "bogus", "null-hand"] == #["bogus"])
+end CrossPlay
+
 section Shards
 open Skat.League Skat.League.Tournament
 open Lean (Json)
@@ -1509,6 +1671,7 @@ def main : IO UInt32 := do
     testSandbox
     testSite
     testRatings
+    testCrossPlay
     testShards
     testPlay).run {}
   IO.println s!"{t.passed} passed, {t.failed} failed"
