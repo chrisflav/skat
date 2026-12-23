@@ -61,6 +61,12 @@ jobs:
             --path tests/assets/submission --json results.json --markdown results.md
           cat results.md >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Cross-play smoke run
+        run: |
+          .lake/build/bin/skat-league crossplay --no-build --games suit --deals 1 --boot 50 \
+            --path examples/house --path examples/random-python --markdown crossplay.md
+          cat crossplay.md >> "$GITHUB_STEP_SUMMARY"
+
       # skat-league play: a scripted browser plays sessions against submissions
       # through the HTTP transport (the tests of `lake test` cover the rest);
       # the page's script at least parses.

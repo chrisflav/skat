@@ -107,6 +107,20 @@ afterwards with the same results. The number of deals follows from the spread of
 and the gaps between the ratings of the previous tournament (`skat-league plan`). The methods
 page of the website explains the statistics.
 
+**Cross-play** (`skat-league crossplay`, `Skat/League/CrossPlay.lean`, a prototype) asks what
+the pair matches cannot: in them a participant always defends next to a copy of itself, so
+conventions that only copies of an engine share (as self-play can teach) count as skill. Cross-play
+plays every deal of the play league with every assignment of the participants to the three seats
+(`n³` games per deal, copies included) and fits, with a fixed effect per deal, the declarer's margin
+as `dec x − def y − def z`, minus a **self-partner bonus** `self y` when both defenders are copies
+of `y`. It reports per participant a declarer and a defender rating, the self-partner bonus, an
+overall rating with foreign partners, and for comparison the tournament's pair rating from the pair
+games among them, all with 95% intervals from a bootstrap over deals:
+
+```sh
+.lake/build/bin/skat-league crossplay --path ../engine-a --path ../engine-b --games suit --deals 200 --parallel 8
+```
+
 The **house agent** (`Skat/AI/House.lean`) bids by rules of thumb and plays by perfect
 information Monte Carlo with 8 worlds per card; it is deterministic for a seed.
 

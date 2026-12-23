@@ -3,6 +3,7 @@ import Skat.League.Manifest
 import Skat.League.Client
 import Skat.League.Site
 import Skat.League.Tournament
+import Skat.League.CrossPlay
 import Skat.League.Assets
 import Skat.League.Sandbox
 import Skat.League.Play
@@ -1071,6 +1072,84 @@ def testRatings : TestM Unit := do
   check "histogram: median within 6%" ((h.quantile 0.5 - 0.25).abs < 0.015 && h.count == 5)
 end Ratings
 
+section CrossPlay
+open Skat.League Skat.League.CrossPlay
+
+/-- Games of every lineup of `n` participants on `deals` deals whose margins follow the model
+exactly: declarer `dec x`, defenders `def y + def z`, copies `self y`, deal `7 d - 3`. -/
+def modelGames (n deals : Nat) (dec dfn self : Array Int) : Array GameOut := Id.run do
+  let mut out := #[]
+  for d in [0:deals] do
+    for lu in lineups ((List.range n).toArray) do
+      let decl := d % 3
+      let g0 : GameOut := { stratum := "suit", deal := d, seats := lu, declarer := decl, points := #[0, 0, 0] }
+      let (y, z) := g0.defenders
+      let m := (7 * d : Int) - 3 + dec[g0.decl]! - dfn[y]! - dfn[z]! - (if y == z then self[y]! else 0)
+      out := out.push { g0 with points := (#[0, 0, 0] : Array Int).set! decl m }
+  return out
+
+def normalsOf (n : Nat) (gs : Array GameOut) : Array (Array Normal) :=
+  #[(gs.map (·.deal)).toList.eraseDups.toArray.map fun d => dealNormal n (gs.filter (·.deal == d))]
+
+def testCrossPlay : TestM Unit := do
+  let lus := lineups #[0, 1, 2]
+  check "crossplay: every lineup" (lus.size == 27 && lus.contains #[0, 0, 0] && lus.contains #[2, 1, 0]
+    && lus.toList.eraseDups.length == 27)
+  -- the model is recovered exactly from games that follow it
+  let dec : Array Int := #[0, 10, -5, 3]
+  let dfn : Array Int := #[0, 4, -2, 6]
+  let self : Array Int := #[1, 0, 8, -3]
+  let gs := modelGames 4 5 dec dfn self
+  match rate 4 (normalsOf 4 gs) 50 1 with
+  | none => check "crossplay: model fitted" false
+  | some r =>
+    let got (f : Components → Option Rating.Rated) : Array Float :=
+      r.components.map fun c => ((f c).map (·.rating)).getD 1000.0
+    let same (xs : Array Float) (ys : Array Int) : Bool :=
+      (xs.zip ys).all fun (x, y) => (x - Float.ofInt y).abs < 1e-6
+    check "crossplay: declarer ratings" (same (got (·.dec)) dec) s!"{got (·.dec)}"
+    check "crossplay: defender ratings" (same (got (·.dfn)) dfn) s!"{got (·.dfn)}"
+    check "crossplay: self-partner bonuses, the house agent's too" (same (got (·.self)) self && !r.houseSelfFixed)
+      s!"{got (·.self)}"
+    check "crossplay: overall" (((r.components[1]!.overall).map (·.rating)).any fun x => (x - 6.0).abs < 1e-6)
+    check "crossplay: no residuals" (r.residualSd < 1e-6 && r.games == 5 * 64) s!"{r.residualSd}"
+    check "crossplay: exact data, no uncertainty" (r.components.all fun c => c.self.any (·.stderr < 1e-6))
+  -- two participants: the house agent's bonus cannot be told from the deals and is fixed at 0
+  let gs2 := modelGames 2 4 #[0, 5] #[0, 2] #[0, 3]
+  match rate 2 (normalsOf 2 gs2) 20 1 with
+  | none => check "crossplay: two participants fitted" false
+  | some r => check "crossplay: two participants fix the house agent's bonus" (r.houseSelfFixed &&
+      (r.components[1]!.self.any fun x => (x.rating - 3.0).abs < 1e-6))
+  -- the pair match within a deal: one alone against two copies of the other, in all seats
+  let deal0 := gs2.filter (·.deal == 0)
+  let manual : Float := Id.run do
+    let mut p1 : Int := 0
+    let mut p0 : Int := 0
+    for g in deal0 do
+      if g.seats.contains 0 && g.seats.contains 1 then
+        for (s, x) in g.seats.zip g.points do
+          if s == 1 then p1 := p1 + x else p0 := p0 + x
+    return (Float.ofInt p1 - Float.ofInt p0) / 9.0
+  check "crossplay: pair difference as in the tournament" ((pairDiff deal0 1 0).any (near · manual))
+    s!"{pairDiff deal0 1 0} vs {manual}"
+  check "crossplay: pair difference needs all six games" (pairDiff (deal0.extract 0 5) 1 0).isNone
+  -- a real run: three built-in agents on one deal, every lineup, reproducible
+  let ps : Array Tournament.Participant :=
+    #[{ name := Tournament.houseName, hello := none }, { name := "first", hello := none },
+      { name := "random", hello := none }]
+  let factory (k : Nat) : IO AgentFactory := pure <|
+    if k == 0 then AI.houseAgent else if k == 1 then AI.simpleAgent "first" .firstLegal else AI.simpleAgent "random" .random
+  let s : Settings := { games := #["suit"], deals := 1, seed := 3, boot := 50 }
+  let (sts, games) ← run s ps factory 1
+  let (_, again) ← run s ps factory 1
+  check "crossplay: n³ games per deal" (games.size == 27 && sts.size == 1 && sts[0]!.2 == #[0, 1, 2])
+  check "crossplay: one declarer seat per deal" ((games.map (·.declarer)).toList.eraseDups.length == 1)
+  check "crossplay: games are reproducible" (games == again)
+  let res := report s (ps.map (·.name)) sts games
+  check "crossplay: report" ((Tournament.arrOf (Tournament.get res ["ratings", "ratings"])).size == 3 &&
+    (Tournament.arrOf (Tournament.get res ["game_records"])).size == 27) (res.compress.take 300).toString
+end CrossPlay
+
 section Shards
 open Skat.League Skat.League.Tournament
 open Lean (Json)
@@ -1509,6 +1588,7 @@ def main : IO UInt32 := do
     testSandbox
     testSite
     testRatings
+    testCrossPlay
     testShards
     testPlay).run {}
   IO.println s!"{t.passed} passed, {t.failed} failed"

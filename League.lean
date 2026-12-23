@@ -1,5 +1,6 @@
 import Skat.League.Conformance
 import Skat.League.Tournament
+import Skat.League.CrossPlay
 import Skat.League.Play
 
 open Lean (Json)
@@ -67,6 +68,8 @@ commands:
                 with ratings (--shard K/N runs one shard and writes its raw results)
   merge         merge the shards of a tournament (--shards DIR) into results with ratings
   plan          deals per league and shards of a tournament, from the last one (--previous)
+  crossplay     the play league with every assignment of the participants to the seats:
+                declarer, defender and self-partner ratings (prototype)
   play          play against two engines in the browser (see docs/play.md)
 
 Registry entries are built and run in containers (--sandbox docker, the default
@@ -125,6 +128,10 @@ tournament, merge and plan:
   --build-seconds X  seconds to build a submission without a previous tournament (default 300)
   --open-seconds X   seconds of the open league of a submission without a previous tournament (default 120)
   --max-shards N     most shards (default 32)
+
+crossplay (also --games, --seed, --parallel, --boot, --json, --markdown):
+  --deals N          deals per game pattern; every deal is played n³ times for n
+                     participants (default 20)
 
 play:
   --engine SPEC      an engine: a registry name, path:DIR or builtin:house (repeatable, at most
@@ -711,6 +718,66 @@ def conformanceCmd (o : Options) : IO UInt32 := do
   let ok ← conformance cmd o.cfg.limits (some m) o.transcript
   return if ok then 0 else 1
 
+/-! ## Cross-play -/
+
+/-- The cross-play ratings as a Markdown table. -/
+def crossplayMarkdown (res : Json) : String := Id.run do
+  let cell (r : Json) : String :=
+    if r == .null then "–" else s!"{fmt (get r ["rating"])} [{fmt (get r ["ci_low"])}, {fmt (get r ["ci_high"])}]"
+  let part (title : String) (rs : Json) : String :=
+    let rows := match get rs ["ratings"] with | .arr xs => xs | _ => #[]
+    let sorted := rows.qsort fun a b =>
+      Tournament.floatOf (get a ["overall", "rating"]) > Tournament.floatOf (get b ["overall", "rating"])
+    let fixed := if get rs ["house_self_fixed"] == .bool true then
+      " The house agent's self-partner bonus is fixed at 0 (fewer than three participants)." else ""
+    s!"\n\n### {title}\n\n{fmt (get rs ["games"])} games, residual s.d. {fmt (get rs ["residual_sd"])}.{fixed}\n\n" ++
+      table ["Participant", "Overall", "Declarer", "Defender", "Self-partner bonus", "Pair rating", "Games"]
+        (sorted.map fun r => [fmt (get r ["name"]), cell (get r ["overall"]), cell (get r ["declarer"]),
+          cell (get r ["defender"]), cell (get r ["self_partner"]), cell (get r ["pair"]), fmt (get r ["games"])])
+  let mut out := s!"## Cross-play: play league\n\n{fmt (get res ["config", "deals"])} deals per game type, " ++
+    "each with every assignment of the participants to the seats. Overall, declarer, defender and " ++
+    "self-partner bonus: the declarer's margin (Seeger-Fabian points of the declarer minus a defender) " ++
+    "per game better than the house agent (see `Skat/League/CrossPlay.lean`); the pair rating is the " ++
+    "tournament's rating (points per seat-game) from the pair games among them. 95% bootstrap intervals over deals."
+  out := out ++ part "All game types" (get res ["ratings"])
+  match get res ["by_game"] with
+  | .obj kvs => for (st, rs) in kvs.toList do out := out ++ part st rs
+  | _ => pure ()
+  return out ++ "\n"
+
+def crossplayCmd (o : Options) : IO UInt32 := do
+  let s : CrossPlay.Settings := { games := o.cfg.games, deals := if o.dealsSet then o.cfg.deals else 20
+                                  seed := o.cfg.seed, boot := o.boot }
+  let mut entrants : Array Tournament.Entrant := #[]
+  for t in ← targets o do
+    if let some e := t.error then
+      IO.eprintln s!"== {t.name}: {e}"
+      continue
+    try
+      let st ← startTarget o t
+      let _ ← st.client.close
+      match st.hello with
+      | .error e => IO.eprintln s!"  handshake failed: {e}"
+      | .ok hello =>
+        if !capableOf hello "play" then
+          IO.eprintln "  no play capability: left out"
+          continue
+        let name := Tournament.strOf (get (Json.mkObj st.base) ["name"])
+        entrants := entrants.push { name, hello, sub := ← Submission.new st.cmd o.cfg.limits st.stats
+                                    tallies := #[("play", ← Tally.new)] }
+    catch e => IO.eprintln s!"== {t.name}: {e}"
+  let ps := Tournament.participants "play" (entrants.map fun e => (e.name, e.hello))
+  let (sts, games) ← try
+      CrossPlay.run s ps (CrossPlay.entrantFactory ps entrants) o.cfg.parallel
+    finally
+      for e in entrants do e.sub.closeAll
+  let res := CrossPlay.report s (ps.map (·.name)) sts games
+  if let some f := o.json then IO.FS.writeFile f (res.compress ++ "\n")
+  let md := crossplayMarkdown res
+  if let some f := o.markdown then IO.FS.writeFile f md
+  IO.println md
+  return 0
+
 /-! ## Playing in the browser -/
 
 /--
@@ -800,6 +867,7 @@ def main (args : List String) : IO UInt32 := do
   | "tournament" => tournamentCmd o
   | "merge" => mergeCmd o
   | "plan" => planCmd o
+  | "crossplay" => crossplayCmd o
   | "play" => playCmd o
   | "changed" =>
     let some base := o.base | throw (IO.userError "changed needs --base FILE")
