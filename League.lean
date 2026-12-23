@@ -46,6 +46,9 @@ structure Options where
   engines : Array String := #[]
   playCfg : Play.Config := {}
   noOpen : Bool := false
+  /-- `crossplay`: most games without asking (`--max-games`), keep every game (`--game-records`). -/
+  maxGames : Nat := 20000
+  gameRecords : Bool := false
 deriving Inhabited
 
 /-- Are the submissions run in containers? -/
@@ -131,8 +134,11 @@ tournament, merge and plan:
   --max-shards N     most shards (default 32)
 
 crossplay (also --games, --seed, --parallel, --boot, --json, --markdown):
-  --deals N          deals per game pattern; every deal is played n³ times for n
-                     participants (default 20)
+  --deals N          deals per game pattern; every deal is played k³ times for the k
+                     participants of the pattern (default 20)
+  --max-games N      refuse to start more games than this (default 20000); every game
+                     starts a fresh process (a container for registry entries) per seat
+  --game-records     keep every game in the JSON results
 
 play:
   --engine SPEC      an engine: a registry name, path:DIR or builtin:house (repeatable, at most
@@ -169,6 +175,7 @@ def parseOptions : List String → Options → Except String Options
   | "--no-build" :: rest, o => parseOptions rest { o with build := false }
   | "--quiet" :: rest, o => parseOptions rest { o with cfg.limits.stderr := false }
   | "--no-open" :: rest, o => parseOptions rest { o with noOpen := true }
+  | "--game-records" :: rest, o => parseOptions rest { o with gameRecords := true }
   | flag :: value :: rest, o => do
     let num : Except String Nat := match value.toNat? with
       | some n => .ok n
@@ -222,6 +229,7 @@ def parseOptions : List String → Options → Except String Options
       | "--deals-full" => do pure { o with leagueDeals := o.leagueDeals.push ("full", ← num) }
       | "--chunk" => do pure { o with chunk := max 1 (← num), planOpts.chunk := max 1 (← num) }
       | "--boot" => do pure { o with boot := ← num }
+      | "--max-games" => do pure { o with maxGames := ← num }
       | "--shard" => match shardOf? value with
         | some p => pure { o with shard := some p }
         | none => .error "--shard expects K/N with K < N"
@@ -732,6 +740,7 @@ def crossplayMarkdown (res : Json) : String := Id.run do
   let failed (m : Json) : Option String := match get m ["error"] with
     | .str e => some s!"\n\n{e}."
     | _ => none
+  let boot := fmt (get res ["config", "boot"])
   let part (title : String) (rs : Json) : String :=
     let win := get rs ["win"]
     let points := get rs ["points"]
@@ -739,13 +748,14 @@ def crossplayMarkdown (res : Json) : String := Id.run do
       " The house agent's self-partner bonus is fixed at 0 (fewer than three participants)." else ""
     let winPart := (failed win).getD <|
       s!"\n\nWin/loss (logit of the declarer's winning chance), {fmt (get win ["informative_deals"])} " ++
-      s!"informative deals.{fixed} Pair rating: the tournament's rating (points per seat-game).\n\n" ++
+      s!"informative deals, {fmt (get win ["replicates"])} of {boot} bootstrap replicates.{fixed} " ++
+      "Pair rating: the tournament's rating (points per seat-game) from the pair games among these.\n\n" ++
       table ["Participant", "Overall", "Declarer", "Defender", "Self-partner bonus", "Pair rating", "Games"]
         ((rowsOf win).map fun r => [fmt (get r ["name"]), cell (get r ["overall"]), cell (get r ["declarer"]),
           cell (get r ["defender"]), cell (get r ["self_partner"]), cell (get r ["pair"]), fmt (get r ["games"])])
     let pointsPart := (failed points).getD <|
       s!"\n\nSeeger-Fabian margin (declarer minus a defender) per game, residual s.d. " ++
-      s!"{fmt (get points ["residual_sd"])}.\n\n" ++
+      s!"{fmt (get points ["residual_sd"])}, {fmt (get points ["replicates"])} of {boot} bootstrap replicates.\n\n" ++
       table ["Participant", "Overall", "Declarer", "Defender", "Games"]
         ((rowsOf points).map fun r => [fmt (get r ["name"]), cell (get r ["overall"]), cell (get r ["declarer"]),
           cell (get r ["defender"]), fmt (get r ["games"])])
@@ -754,6 +764,24 @@ def crossplayMarkdown (res : Json) : String := Id.run do
     "each with every assignment of the participants to the seats. Ratings are better than the house agent " ++
     "(see `Skat/League/CrossPlay.lean`), with 95% bootstrap intervals over deals; 0.1 on the logit scale " ++
     "is about 2 percentage points of winning chance at 75%."
+  let names (j : Json) : String := match j with
+    | .arr xs => ", ".intercalate (xs.map fmt).toList
+    | _ => ""
+  match get res ["strata"] with
+  | .obj kvs =>
+    for (st, x) in kvs.toList do
+      let left := names (get x ["left_out"])
+      out := out ++ s!"\n\n- {st}: {names (get x ["participants"])}" ++
+        (if left.isEmpty then "" else s!"; left out (support only part of the pattern): {left}")
+  | _ => pure ()
+  let subs := match get res ["submissions"] with | .arr xs => xs | _ => #[]
+  if !subs.isEmpty then
+    out := out ++ "\n\n### Submissions\n\nInvalid or missing answers and delegated decisions were played by " ++
+      "the house agent.\n\n" ++
+      table ["Submission", "Invalid", "Delegated", "Failures", "OOM kills", "Median ms", "p95 ms", "Error"]
+        (subs.map fun x => [fmt (get x ["name"]), fmt (get x ["invalid"]), fmt (get x ["delegated"]),
+          fmt (get x ["failures"]), fmt (get x ["oom_kills"]), fmt (get x ["time_play", "median_ms"]),
+          fmt (get x ["time_play", "p95_ms"]), fmt (get x ["error"])])
   out := out ++ part "All game types" (get res ["ratings"])
   match get res ["by_game"] with
   | .obj kvs => for (st, rs) in kvs.toList do out := out ++ part st rs
@@ -761,36 +789,76 @@ def crossplayMarkdown (res : Json) : String := Id.run do
   return out ++ "\n"
 
 def crossplayCmd (o : Options) : IO UInt32 := do
+  let unknown := CrossPlay.unknownGames o.cfg.games
+  if !unknown.isEmpty then throw (IO.userError s!"crossplay: unknown game patterns {unknown.toList}")
   let s : CrossPlay.Settings := { games := o.cfg.games, deals := if o.dealsSet then o.cfg.deals else 20
-                                  seed := o.cfg.seed, boot := o.boot }
-  let mut entrants : Array Tournament.Entrant := #[]
+                                  seed := o.cfg.seed, boot := o.boot, records := o.gameRecords }
+  -- the submissions that take part, the answers before the games (the handshake), and the others
+  let mut entrants : Array (Tournament.Entrant × Nat) := #[]
+  let mut absent : Array Json := #[]
   for t in ← targets o do
+    let missing (e : String) : Json := Json.mkObj [("name", Json.str t.name), ("error", Json.str e)]
     if let some e := t.error then
       IO.eprintln s!"== {t.name}: {e}"
+      absent := absent.push (missing e)
       continue
     try
       let st ← startTarget o t
       let _ ← st.client.close
+      let name := Tournament.strOf (get (Json.mkObj st.base) ["name"])
+      let missing (e : String) : Json := Json.mkObj [("name", Json.str name), ("error", Json.str e)]
       match st.hello with
-      | .error e => IO.eprintln s!"  handshake failed: {e}"
+      | .error e =>
+        IO.eprintln s!"  handshake failed: {e}"
+        absent := absent.push (missing s!"handshake failed: {e}")
       | .ok hello =>
         if !capableOf hello "play" then
           IO.eprintln "  no play capability: left out"
+          absent := absent.push (missing "no play capability")
           continue
-        let name := Tournament.strOf (get (Json.mkObj st.base) ["name"])
-        entrants := entrants.push { name, hello, sub := ← Submission.new st.cmd o.cfg.limits st.stats
-                                    tallies := #[("play", ← Tally.new)] }
-    catch e => IO.eprintln s!"== {t.name}: {e}"
-  let ps := Tournament.participants "play" (entrants.map fun e => (e.name, e.hello))
-  let (sts, games) ← try
-      CrossPlay.run s ps (CrossPlay.entrantFactory ps entrants) o.cfg.parallel
-    finally
-      for e in entrants do e.sub.closeAll
-  let res := CrossPlay.report s (ps.map (·.name)) sts games
+        entrants := entrants.push ({ name, hello, sub := ← Submission.new st.cmd o.cfg.limits st.stats
+                                     tallies := #[("play", ← Tally.new)] }, (← st.stats.times.get).size)
+    catch e =>
+      IO.eprintln s!"== {t.name}: {e}"
+      absent := absent.push (missing (toString e))
+  let closeAll : IO Unit := do for (e, _) in entrants do e.sub.closeAll
+  let ps := Tournament.participants "play" (entrants.map fun (e, _) => (e.name, e.hello))
+  let names := ps.map (·.name)
+  let plans := CrossPlay.strata s.games ps
+  if plans.isEmpty then
+    IO.eprintln "crossplay: no game type has two participants (the house agent and a submission that supports all of its pattern)"
+    closeAll
+    return 1
+  for p in plans do
+    if !p.leftOut.isEmpty then
+      IO.eprintln s!"  {p.name}: left out, they support only part of the pattern: {", ".intercalate (p.leftOut.map (names[·]!)).toList}"
+  let planned := CrossPlay.plannedGames plans s.deals
+  IO.eprintln s!"== crossplay: {planned} games ({plans.size} game types, {s.deals} deals each)"
+  if planned > o.maxGames then
+    IO.eprintln s!"crossplay: {planned} games are more than --max-games {o.maxGames}; raise it to play them"
+    closeAll
+    return 1
+  let (plans, games) ← try
+      CrossPlay.run s ps (CrossPlay.entrantFactory ps (entrants.map (·.1))) o.cfg.parallel
+    finally closeAll
+  -- what the harness counted: answers the house agent gave instead, failures, memory
+  let mut subs : Array Json := #[]
+  for (e, before) in entrants do
+    let c ← Tournament.countersOf e "play" before
+    if c.invalid > 0 || c.delegated > 0 then
+      IO.eprintln s!"crossplay: {e.name}: {c.invalid} invalid or missing answers, {c.delegated} delegated, played by the house agent"
+    subs := subs.push (Json.mkObj [("name", Json.str e.name), ("invalid", Lean.toJson c.invalid),
+      ("invalid_examples", Json.arr c.invalidExamples), ("delegated", Lean.toJson c.delegated),
+      ("time_play", c.play.timing), ("failures", Lean.toJson (← e.sub.stats.failures.get).size),
+      ("oom_kills", Lean.toJson (← e.sub.stats.oomKills.get)),
+      ("peak_memory_kb", Lean.toJson (← e.sub.stats.peakKb.get))])
+  let res := CrossPlay.report s names plans games (subs ++ absent)
   if let some f := o.json then IO.FS.writeFile f (res.compress ++ "\n")
   let md := crossplayMarkdown res
   if let some f := o.markdown then IO.FS.writeFile f md
   IO.println md
+  for m in ["win", "points"] do
+    if let .str e := get res ["ratings", m, "error"] then IO.eprintln s!"crossplay: {m} model: {e}"
   return 0
 
 /-! ## Playing in the browser -/

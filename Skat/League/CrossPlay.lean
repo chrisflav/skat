@@ -58,7 +58,18 @@ In both models **overall** is `(dec + 2 · def) / 3`, as a participant declares
 in a third of its seats: better than the house agent, with foreign partners.
 The uncertainty comes from the same seeded bootstrap over deals as the
 tournament's ratings: the deals of every game type are resampled with
-replacement and both models are fitted again.
+replacement and both models are fitted again. Replicates whose fit fails are
+left out and counted (`replicates`). The two models and the pair ratings use
+separate bootstrap streams, so no paired difference between them is reported.
+
+**Game types.** A game type is played by the participants that support all of
+its pattern; those that support only part of it are left out of it and listed
+(`left_out`). So the participants do not depend on their order, and the pair
+games among them are the games of the tournament's pair matches, whose pattern
+(`Tournament.pairPattern`) is then the whole pattern too.
+
+**Cost.** A game type with `k` participants costs `k³` games per deal
+(`plannedGames`), every game a fresh process per seat of a submission.
 -/
 
 namespace Skat.League.CrossPlay
@@ -73,6 +84,8 @@ structure Settings where
   seed : Nat := 1
   /-- Bootstrap replicates. -/
   boot : Nat := 1000
+  /-- Keep every game in the results (`game_records`, `n³ · deals` per game type). -/
+  records : Bool := false
 deriving Inhabited
 
 /-! ## Games -/
@@ -105,18 +118,42 @@ def GameOut.json (g : GameOut) : Json :=
   Json.arr (#[Json.str g.stratum, Lean.toJson g.deal] ++ g.seats.map Lean.toJson ++
     #[Lean.toJson g.declarer] ++ g.points.map Lean.toJson)
 
-/-- The game types the participants play, each with its pattern and the participants that
-support it (indices); participant `k` narrows the pattern to the kinds all before it support. -/
-def strata (games : Array String) (ps : Array Tournament.Participant) : Array (String × Pattern × Array Nat) :=
+/-- A game type of a run: its pattern, the participants that play it and those left out of it
+because they support only part of its pattern (indices into the participants). -/
+structure Plan where
+  name : String
+  pattern : Pattern
+  members : Array Nat
+  leftOut : Array Nat := #[]
+deriving Inhabited
+
+/-- The game names that are not patterns. -/
+def unknownGames (games : Array String) : Array String := games.filter fun g => (patternOf? g).isNone
+
+/-- Does the submission support every kind of the pattern? -/
+def supportsAll (h : Hello) (p : Pattern) : Bool :=
+  match restrict h p with
+  | some q => q.kinds.size == p.kinds.size
+  | none => false
+
+/-- The game types with at least two participants that support all of the pattern (the house
+agent supports everything); participants that support part of it are left out of it. -/
+def strata (games : Array String) (ps : Array Tournament.Participant) : Array Plan :=
   games.filterMap fun g => do
-    let p0 ← patternOf? g
-    let (p, ms) := ps.zipIdx.foldl (init := (p0, (#[] : Array Nat))) fun (p, ms) (q, k) =>
+    let p ← patternOf? g
+    let members := ps.zipIdx.filterMap fun (q, k) =>
       match q.hello with
-      | none => (p, ms.push k)
-      | some h => match restrict h p with
-        | some p' => (p', ms.push k)
-        | none => (p, ms)
-    if ms.size < 2 then none else some (g, p, ms)
+      | none => some k
+      | some h => if supportsAll h p then some k else none
+    let leftOut := ps.zipIdx.filterMap fun (q, k) =>
+      match q.hello with
+      | some h => if (restrict h p).isSome && !supportsAll h p then some k else none
+      | none => none
+    if members.size < 2 then none else some { name := g, pattern := p, members, leftOut }
+
+/-- Games of a run: `k³` per deal for a game type with `k` participants. -/
+def plannedGames (plans : Array Plan) (deals : Nat) : Nat :=
+  plans.foldl (fun acc p => acc + p.members.size ^ 3 * deals) 0
 
 /-- Every assignment of the participants `ms` to the three seats, copies included. -/
 def lineups (ms : Array Nat) : Array (Array Nat) :=
@@ -163,28 +200,32 @@ def resampleWeights (sizes : Array Nat) (g : Rng) : Array (Array Float) × Rng :
 
 /-- The point estimates with the intervals of `boot` refits on resampled deals (seeded). -/
 def bootstrap (n : Nat) (sizes : Array Nat) (point : Coefs) (refit : Array (Array Float) → Option Coefs)
-    (boot seed : Nat) : Array Components := Id.run do
+    (boot seed : Nat) : Array Components × Nat := Id.run do
   let cols := point.size
   let mut reps : Array (Array Float) := Array.replicate (cols + n) #[]
   let mut g := Rng.ofSeed seed
+  let mut used := 0
   for _ in [0:boot] do
     let (w, g') := resampleWeights sizes g
     g := g'
     let some c := refit w | continue
+    used := used + 1
     for col in [0:cols] do
       if let some x := c[col]! then reps := reps.modify col (·.push x)
     for k in [0:n] do
       if let some x := overallOf n c k then reps := reps.modify (cols + k) (·.push x)
   let comp (col : Nat) : Option Rating.Rated :=
     if col < cols then point[col]!.map (rated · reps[col]!) else none
-  return (List.range n).toArray.map fun k =>
+  return ((List.range n).toArray.map fun k =>
     { dec := comp k, dfn := comp (n + k), self := comp (2 * n + k)
-      overall := (overallOf n point k).map (rated · reps[cols + k]!) }
+      overall := (overallOf n point k).map (rated · reps[cols + k]!) }, used)
 
 /-- The result of a model with its bootstrap. -/
 structure Result where
   components : Array Components
   games : Nat
+  /-- Bootstrap replicates whose fit succeeded. -/
+  replicates : Nat := 0
   /-- Win model: the house agent's self-partner bonus is fixed at 0. -/
   houseSelfFixed : Bool := false
   /-- Win model: deals with both won and lost games. -/
@@ -316,7 +357,8 @@ def rateWin (n : Nat) (strata : Array (Array (Array Cell))) (boot seed : Nat) : 
   let houseSelf := players < 3
   let point ← fitWin n deals ones.flatten (winFixed n houseSelf)
   let refit (w : Array (Array Float)) := fitWin n deals w.flatten (winFixed n houseSelf)
-  return { components := bootstrap n (strata.map (·.size)) point refit boot seed
+  let (components, replicates) := bootstrap n (strata.map (·.size)) point refit boot seed
+  return { components, replicates
            games := (deals.foldl (fun (a : Float) (cs : Array Cell) => a + cs.foldl (fun a c => a + c.games) 0.0) 0.0).toUInt64.toNat
            houseSelfFixed := houseSelf, informativeDeals := (deals.filter informative).size }
 
@@ -393,8 +435,8 @@ def ratePoints (n : Nat) (strata : Array (Array Normal)) (boot seed : Nat) : Opt
       (ds.zip ws).foldl (init := t) fun t (d, x) => if x == 0.0 then t else t.addScaled d x
   let total := sum (strata.map (·.map fun _ => 1.0))
   let point ← solveNormal n total
-  return { components := bootstrap n (strata.map (·.size)) point (fun w => solveNormal n (sum w)) boot seed
-           games := total.games, residualSd := residualSd n total point }
+  let (components, replicates) := bootstrap n (strata.map (·.size)) point (fun w => solveNormal n (sum w)) boot seed
+  return { components, replicates, games := total.games, residualSd := residualSd n total point }
 
 /-! ## The pair ratings of the same games -/
 
@@ -435,6 +477,7 @@ def ratedJson (r : Option Rating.Rated) : Json :=
 def ratingsJson (s : Settings) (names : Array String) (sts : Array (String × Array Nat))
     (gs : Array GameOut) (seed : Nat) : Json := Id.run do
   let n := names.size
+  let gs := gs.filter fun g => sts.any (·.1 == g.stratum)
   let deals := sts.map fun (st, _) =>
     (List.range s.deals).toArray.filterMap fun i =>
       let d := gs.filter fun g => g.stratum == st && g.deal == i
@@ -449,34 +492,46 @@ def ratingsJson (s : Settings) (names : Array String) (sts : Array (String × Ar
         ("overall", ratedJson c.overall), ("declarer", ratedJson c.dec), ("defender", ratedJson c.dfn)] ++
         extra k)))
   let failed := Json.mkObj [("error", Json.str "the model cannot be fitted to these games")]
-  let win := match rateWin n (deals.map (·.map dealCells)) s.boot seed with
+  let cells := deals.map (·.map dealCells)
+  let anyInformative := cells.any (·.any informative)
+  let win := if !anyInformative then Json.mkObj [("error", Json.str
+      "no informative deals: the declarer won (or lost) every game of every deal")] else
+    match rateWin n cells s.boot seed with
     | some r => Json.mkObj [("ratings", rows r fun k => [("self_partner", ratedJson r.components[k]!.self),
           ("pair", ratedJson (pairs[k]?.join))]),
-        ("informative_deals", Lean.toJson r.informativeDeals),
+        ("informative_deals", Lean.toJson r.informativeDeals), ("replicates", Lean.toJson r.replicates),
         ("house_self_fixed", Lean.toJson r.houseSelfFixed)]
     | none => Json.mkObj [("error", Json.str
         "no finite estimate: a participant always wins or always loses in these games (too few deals)")]
   let points := match ratePoints n (deals.map (·.map (dealNormal n))) s.boot (seed + 2) with
     | some r => Json.mkObj [("ratings", rows r fun _ => []),
-        ("residual_sd", Lean.toJson (round2 r.residualSd))]
+        ("residual_sd", Lean.toJson (round2 r.residualSd)), ("replicates", Lean.toJson r.replicates)]
     | none => failed
-  return Json.mkObj [("games", Lean.toJson (gs.filter fun g => sts.any (·.1 == g.stratum)).size),
+  return Json.mkObj [("games", Lean.toJson gs.size),
     ("deals", Lean.toJson (deals.foldl (fun a ds => a + ds.size) 0)), ("win", win), ("points", points)]
 
-/-- The results of a cross-play run: ratings pooled and by game type, and every game. -/
-def report (s : Settings) (names : Array String) (sts : Array (String × Array Nat))
-    (gs : Array GameOut) : Json :=
+/--
+The results of a cross-play run: the game types with their participants, the
+ratings pooled and by game type, `submissions` (the counters of every
+submission, from the harness) and with `records` every game.
+-/
+def report (s : Settings) (names : Array String) (plans : Array Plan) (gs : Array GameOut)
+    (submissions : Array Json := #[]) : Json :=
   let seed := (Tournament.fnv s!"{s.seed}/crossplay/bootstrap").toNat
-  Json.mkObj [("kind", Json.str "crossplay"),
+  let sts := plans.map fun p => (p.name, p.members)
+  Json.mkObj ([("kind", Json.str "crossplay"),
     ("config", Json.mkObj [("games", Lean.toJson s.games), ("deals", Lean.toJson s.deals),
       ("seed", Lean.toJson s.seed), ("boot", Lean.toJson s.boot)]),
     ("participants", Lean.toJson names),
-    ("strata", Json.mkObj (sts.toList.map fun (st, ms) => (st, Lean.toJson (ms.map (names[·]!))))),
+    ("strata", Json.mkObj (plans.toList.map fun p => (p.name, Json.mkObj [
+      ("participants", Lean.toJson (p.members.map (names[·]!))),
+      ("left_out", Lean.toJson (p.leftOut.map (names[·]!)))]))),
+    ("submissions", Json.arr submissions),
     ("ratings", ratingsJson s names sts gs seed),
     ("by_game", if sts.size ≤ 1 then Json.mkObj [] else
       Json.mkObj (sts.toList.map fun (st, ms) =>
-        (st, ratingsJson s names #[(st, ms)] gs (seed + 3 + (Tournament.fnv st).toNat % 1000000)))),
-    ("game_records", Json.arr (gs.map (·.json)))]
+        (st, ratingsJson s names #[(st, ms)] gs (seed + 3 + (Tournament.fnv st).toNat % 1000000))))] ++
+    (if s.records then [("game_records", Json.arr (gs.map (·.json)))] else []))
 
 /-! ## Running -/
 
@@ -484,29 +539,28 @@ def report (s : Settings) (names : Array String) (sts : Array (String × Array N
 Play every deal of every stratum with every lineup of its participants; agents
 come from `factory k` for participant `k` (the seat `k` agent of a deal gets the
 seed `7 · dealSeed + k`, as in the tournament). The deals are the play league's
-deals of the tournament with the same seed. Returns the strata (name and
-participants) and the games.
+deals of the tournament with the same seed. Returns the game types and the games.
 -/
 def run (s : Settings) (ps : Array Tournament.Participant) (factory : Nat → IO AgentFactory)
-    (parallel : Nat) : IO (Array (String × Array Nat) × Array GameOut) := do
-  let sts := strata s.games ps
-  let items := sts.flatMap fun (g, p, ms) => (List.range s.deals).toArray.map fun i => (g, p, ms, i)
+    (parallel : Nat) : IO (Array Plan × Array GameOut) := do
+  let plans := strata s.games ps
+  let items := plans.flatMap fun p => (List.range s.deals).toArray.map fun i => (p, i)
   let done ← IO.mkRef 0
-  let res ← Tournament.pool items parallel fun (g, p, ms, i) => do
-    let setup := setupFor p (Tournament.dealOf s.seed "play" g i)
-    let seed := Tournament.dealSeed s.seed "play" g i
+  let res ← Tournament.pool items parallel fun (p, i) => do
+    let setup := setupFor p.pattern (Tournament.dealOf s.seed "play" p.name i)
+    let seed := Tournament.dealSeed s.seed "play" p.name i
     let mut out : Array GameOut := #[]
-    for lu in lineups ms do
+    for lu in lineups p.members do
       let mk (k : Nat) : IO Agent := do (← factory lu[k]!) (seed * 7 + k)
       let agents : Vector Agent 3 := #v[← mk 0, ← mk 1, ← mk 2]
       let r ← playSetup agents setup
-      out := out.push { stratum := g, deal := i, seats := lu, declarer := setup.declarer.val
+      out := out.push { stratum := p.name, deal := i, seats := lu, declarer := setup.declarer.val
                         points := r.tournamentPoints }
     let n ← done.modifyGet fun n => (n + 1, n + 1)
     if n % 10 == 0 || n == items.size then
       IO.eprintln s!"  crossplay: {n}/{items.size} deals"
     return out
-  return (sts.map fun (g, _, ms) => (g, ms), res.flatten)
+  return (plans, res.flatten)
 
 /-- The factory of the participants of the play league: the house agent and the entrants. -/
 def entrantFactory (ps : Array Tournament.Participant) (entrants : Array Tournament.Entrant) (k : Nat) : IO AgentFactory := do

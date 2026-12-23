@@ -111,17 +111,26 @@ page of the website explains the statistics.
 the pair matches cannot: in them a participant always defends next to a copy of itself, so
 conventions that only copies of an engine share (as self-play can teach) count as skill. Cross-play
 plays every deal of the play league with every assignment of the participants to the three seats
-(`n³` games per deal, copies included) and fits two models with a fixed effect per deal. The
-**win model**, logit of the declarer's winning chance `dec x − def y − def z`, minus a
-**self-partner bonus** `self y` when both defenders are copies of `y`, reported with the
-tournament's pair rating from the pair games among them for comparison. The **points model**,
-the declarer's Seeger-Fabian margin `dec x − def y − def z`, has no self-partner term: a game can
-be lost only once, so two weak defenders cost less than twice one in points, which would look like
-a bonus. Both give declarer, defender and overall ratings with foreign partners, with 95% intervals
-from a bootstrap over deals:
+(`k³` games per deal for the `k` participants of a game type, copies included) and fits two models
+with a fixed effect per deal. The **win model**, logit of the declarer's winning chance
+`dec x − def y − def z`, minus a **self-partner bonus** `self y` when both defenders are copies of
+`y`, is reported with the pair rating from the pair games among the same games (the tournament's
+pair matches on these deals). The **points model**, the declarer's Seeger-Fabian margin
+`dec x − def y − def z`, has no self-partner term: a game can be lost only once, so two weak
+defenders cost less than twice one in points, which would look like a bonus. Both give declarer,
+defender and overall ratings with foreign partners, with 95% intervals from a bootstrap over deals.
+A game type is played only by the participants that support all of its pattern; the others are
+listed as left out. The results also count, per submission, the invalid or missing answers the
+house agent played instead, failures and memory, as `run` does.
+
+The cost grows with the cube of the participants: with the house agent and three submissions,
+`--deals 200 --games suit` is 4³ · 200 = 12,800 games, each starting a fresh process (for registry
+entries a container) per submission seat. The command prints the number of games first and refuses
+more than `--max-games` (default 20,000):
 
 ```sh
-.lake/build/bin/skat-league crossplay --path ../engine-a --path ../engine-b --games suit --deals 200 --parallel 8
+.lake/build/bin/skat-league crossplay --path ../engine-a --path ../engine-b --path ../engine-c \
+  --games suit --deals 200 --parallel 8
 ```
 
 The **house agent** (`Skat/AI/House.lean`) bids by rules of thumb and plays by perfect
