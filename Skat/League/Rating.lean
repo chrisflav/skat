@@ -145,6 +145,12 @@ structure Rated where
   hi : Float
 deriving Inhabited, Repr
 
+/-- A point estimate with the standard error and 95% interval of its bootstrap replicates. -/
+def rated (point : Float) (reps : Array Float) : Rated :=
+  let xs := reps.qsort (· < ·)
+  if xs.isEmpty then { rating := point, stderr := 0.0, lo := point, hi := point }
+  else { rating := point, stderr := stdDev xs, lo := quantile xs 0.025, hi := quantile xs 0.975 }
+
 /-- Resample the deals of every stratum (the same deals for all its pairs). -/
 def resample (strata : Array Stratum) (g : Rng) : Array Stratum × Rng := Id.run do
   let mut g := g
@@ -172,10 +178,7 @@ def rate (m : Nat) (strata : Array Stratum) (boot seed : Nat) : Array (Option Ra
     let r := fit m (pairMeans s)
     for k in [0:m] do
       if let some x := r[k]! then reps := reps.modify k (·.push x)
-  return (List.range m).toArray.map fun k => (point[k]!).map fun x =>
-    let xs := reps[k]!.qsort (· < ·)
-    if xs.isEmpty then { rating := x, stderr := 0.0, lo := x, hi := x }
-    else { rating := x, stderr := stdDev xs, lo := quantile xs 0.025, hi := quantile xs 0.975 }
+  return (List.range m).toArray.map fun k => (point[k]!).map (rated · reps[k]!)
 
 /-! ## How many deals -/
 

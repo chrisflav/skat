@@ -3,6 +3,7 @@ import Skat.League.Manifest
 import Skat.League.Client
 import Skat.League.Site
 import Skat.League.Tournament
+import Skat.League.Ranking
 import Skat.League.CrossPlay
 import Skat.League.Assets
 import Skat.League.Sandbox
@@ -994,6 +995,18 @@ def testSite : TestM Unit := do
     && has tindex "id=\"play-house\"")
   check "site: league page" (has tplay "Ratings by game type" && has tplay "Head to head"
     && has tplay "id=\"history\"" && has tplay "<polyline" && has tplay "Against the house agent")
+  -- the fixtures are older than the ranking: by rating, without a ranking section
+  check "site: a tournament without a ranking" (!has tplay "id=\"ranking\"")
+  let place (name : String) (rank : Nat) (score : Int) : Lean.Json := Lean.Json.mkObj [("name", Lean.Json.str name),
+    ("rank", Lean.toJson rank), ("copeland", Lean.toJson score), ("undecided", Lean.toJson (1 : Nat)),
+    ("nash", Lean.Json.mkObj [("score", Lean.toJson (-3.25 : Float)), ("weight", Lean.toJson (0.5 : Float))])]
+  let rankedLg := (League.Site.tournamentLeague (truns.back!).json "play")
+    |>.setObjVal! "ranking" (Lean.Json.arr #[place evil 1 2, place "house agent" 2 0, place "house" 3 (-2)])
+    |>.setObjVal! "equal_margin" (Lean.toJson (1.0 : Float))
+  let rankedHtml := League.Site.rankingBlurb "" rankedLg ++ League.Site.rankingTable "" rankedLg
+  check "site: ranking" (has rankedHtml "Copeland" && has rankedHtml "-3.25" && !has rankedHtml evil)
+  check "site: ratings in the order of the ranking" ((League.Site.rankedOf rankedLg).map
+    (fun r => League.Site.str (League.Site.get r ["name"])) == #[evil, "house agent", "house"])
   check "site: intervals drawn" (has tplay "class=\"forest\"" && has tplay "class=\"ci\"")
   check "site: the history of every tournament" (has tplay "2026-12-13T03:17:00Z" && has tplay "2026-12-20T03:17:00Z")
   check "site: tournaments escape untrusted names" (!has (String.join (tfiles.toList.map (·.2))) "<script>alert(2)"
@@ -1070,6 +1083,87 @@ def testRatings : TestM Unit := do
   let h2 := (Histogram.ofTimes (xs.extract 0 2)).merge (Histogram.ofTimes (xs.extract 2 5))
   check "histogram: merge" (h.json.compress == (Histogram.ofJson h2.json).json.compress)
   check "histogram: median within 6%" ((h.quantile 0.5 - 0.25).abs < 0.015 && h.count == 5)
+/-- A stratum whose pairs have the given means, with a spread of `± sd` around them. -/
+def leadStratum (means : Array (Nat × Nat × Float)) (sd : Float := 0.0) (deals : Nat := 20) : Stratum :=
+  { deals, pairs := means.map fun (i, j, x) =>
+      (i, j, (Array.range deals).map fun k => if k % 2 == 0 then x + sd else x - sd) }
+
+/-- Is `p` an equilibrium of the symmetric game `a`? Nobody has a lead against it. -/
+def isEquilibrium (a : Array (Array Float)) (p : Array Float) (eps : Float) : Bool :=
+  near (p.foldl (· + ·) 0.0) 1.0 && p.all (· ≥ 0.0) && (Ranking.against a p).all (· ≤ eps)
+
+def testRanking : TestM Unit := do
+  let nears (xs ys : Array Float) (eps : Float := 1e-4) : Bool :=
+    xs.size == ys.size && (xs.zip ys).all fun (x, y) => near x y eps
+  -- the example of issue 13: aggressive, solid, house, weak (here with the house agent first)
+  let st := leadStratum #[(1, 0, 6), (2, 0, 4), (2, 1, 1), (3, 0, -4), (3, 1, -12), (3, 2, -7)]
+  let r := Ranking.rank 4 #[st] 100 7
+  let row (k : Nat) : Ranking.Place := (r.places.find? (·.who == k)).getD default
+  check "ranking: issue 13, order" (r.places.map (·.who) == #[2, 1, 0, 3]) s!"{repr r.places}"
+  check "ranking: issue 13, Copeland" ((List.range 4).map (fun k => (row k).copeland) == [-1, 1, 3, -3])
+  check "ranking: issue 13, Nash" (nears ((Array.range 4).map fun k => (row k).nash.rating) #[-4, -1, 0, -7])
+  check "ranking: issue 13, the rating puts the aggressive one first"
+    (let f := fit 4 (pairMeans #[st]); (f[1]!.getD 0) > (f[2]!.getD 0))
+  -- outcomes from the intervals
+  check "ranking: outcomes" ([(0.1, 0.5), (-3.0, -0.1), (-0.9, 1.0), (-0.9, 1.1), (0.0, 5.0)].map
+    (fun (lo, hi) => Ranking.Outcome.ofInterval lo hi) == [.win, .loss, .equal, .undecided, .undecided])
+  let one (x sd : Float) (deals boot : Nat) : Ranking.Outcome :=
+    ((Ranking.rank 2 #[leadStratum #[(1, 0, x)] sd deals] boot 1).leads[0]!).outcome
+  check "ranking: a noisy lead is undecided" (one 1 20 20 200 == .undecided && one 5 1 20 200 == .win)
+  check "ranking: copies are equal" (one 0 0 20 200 == .equal)
+  check "ranking: a single deal or no bootstrap decides nothing"
+    (one 5 0 1 200 == .undecided && one 5 0 20 0 == .undecided)
+  let two := Ranking.rank 2 #[leadStratum #[(1, 0, 2)], leadStratum #[(1, 0, 4)] 0 1] 50 1
+  check "ranking: nor a single deal in one game type" (two.leads[0]!.outcome == .undecided)
+  -- ties: 1 and 2 have the same score, 2 is rated higher, but 1 beats it
+  let lead (i j : Nat) (o : Ranking.Outcome) : Ranking.Lead := { i, j, diff := default, outcome := o }
+  let ls := #[lead 1 0 .undecided, lead 2 0 .win, lead 2 1 .loss, lead 3 0 .undecided, lead 3 1 .undecided, lead 3 2 .win]
+  let ratings := #[0.0, 1.0, 9.0, 0.5]
+  let scores := (Array.range 4).map (Ranking.copeland ls (Array.range 4))
+  check "ranking: tied scores" (scores == #[-1, 1, -1, 1]) s!"{scores}"
+  let ord := Ranking.order ls (ratings[·]!) 4 (Array.range 4)
+  check "ranking: head to head before the rating" (ord == #[1, 3, 2, 0]) s!"{ord}"
+  let cyc := #[lead 1 0 .win, lead 2 1 .win, lead 2 0 .loss]
+  check "ranking: a cycle goes by the rating" (Ranking.order cyc (ratings[·]!) 3 (Array.range 3) == #[2, 1, 0])
+  -- a tied group that splits, with a part that is still tied: 0, 1 and 2, 3 within {0, 1, 2, 3}
+  let nested := #[lead 0 2 .win, lead 1 3 .win, lead 1 0 .win, lead 3 2 .win, lead 4 0 .loss, lead 4 1 .win,
+    lead 4 2 .loss, lead 4 3 .loss]
+  let full := Ranking.order nested (fun k => -k.toFloat) 5 (Array.range 5)
+  check "ranking: the order has everyone once" (full.qsort (· < ·) == Array.range 5) s!"{full}"
+  -- Nash averaging
+  let rps := #[#[0.0, 1.0, -1.0], #[-1.0, 0.0, 1.0], #[1.0, -1.0, 0.0]]
+  check "nash: rock paper scissors" (nears (Ranking.nash rps) #[1/3, 1/3, 1/3])
+  let skewed := #[#[0.0, 1.0, -2.0], #[-1.0, 0.0, 3.0], #[2.0, -3.0, 0.0]]
+  check "nash: unequal cycle" (nears (Ranking.nash skewed) #[3/6, 2/6, 1/6]) s!"{Ranking.nash skewed}"
+  let copy := #[#[0.0, 0.0, 1.0, -1.0], #[0.0, 0.0, 1.0, -1.0], #[-1.0, -1.0, 0.0, 1.0], #[1.0, 1.0, -1.0, 0.0]]
+  check "nash: copies share the weight" (nears (Ranking.nash copy) #[1/6, 1/6, 1/3, 1/3]) s!"{Ranking.nash copy}"
+  check "nash: all equal" (nears (Ranking.nash #[#[0.0, 0.0], #[0.0, 0.0]]) #[1/2, 1/2])
+  -- 0 and 1 are even; 1 loses to 2, which 0 beats: many equilibria without 2, with p₁ at most p₀
+  let slack := #[#[0.0, 0.0, 2.0], #[0.0, 0.0, -1.0], #[-2.0, 1.0, 0.0]]
+  check "nash: maximum entropy among several equilibria" (nears (Ranking.nash slack) #[1/2, 1/2, 0] 1e-3)
+    s!"{Ranking.nash slack}"
+  let mut g := Rng.ofSeed 13
+  let mut bad := #[]
+  for t in [0:200] do
+    let n := 2 + t % 7
+    let mut a := Array.replicate n (Array.replicate n 0.0)
+    for i in [0:n] do
+      for j in [0:i] do
+        let (x, g') := g.below 4001
+        g := g'
+        let x := (x.toFloat - 2000.0) / 100.0
+        a := (a.modify i (·.set! j x)).modify j (·.set! i (-x))
+    if !isEquilibrium a (Ranking.nash a) 1e-3 then bad := bad.push t
+  check "nash: equilibria of random games" bad.isEmpty s!"{bad}"
+  -- participants that did not meet: no result, and the difference of the ratings in the game
+  let apart := Ranking.rank 3 #[leadStratum #[(1, 0, 3)], leadStratum #[(2, 0, -2)]] 50 1
+  let last := (apart.places.find? (·.who == 2)).getD default
+  check "ranking: a pair that did not meet" (last.copeland == -1 && last.wins + last.losses + last.equal +
+    last.undecided == 1 && near last.nash.rating (-5) 1e-4) s!"{repr apart.places}"
+  let noisy := leadStratum #[(1, 0, 1), (2, 0, 1), (2, 1, 1)] 5
+  check "ranking: seeded" ((repr (Ranking.rank 3 #[noisy] 50 3)).pretty == (repr (Ranking.rank 3 #[noisy] 50 3)).pretty)
+  check "ranking: intervals of the Nash averages" ((Ranking.rank 3 #[noisy] 200 3).places.any fun p => p.nash.lo < p.nash.hi)
+
 end Ratings
 
 section CrossPlay
@@ -1267,7 +1361,11 @@ def fakeShard (k n : Nat) (subs : Array Json) : Json :=
       let h := (fnv s!"{j.key}/{i}").toNat
       ({ i, aPoints := Int.ofNat (h % 400) - 150, bPoints := Int.ofNat (h / 400 % 300) - 100
          aSeats := 9, bSeats := 9, passed := h % 2
-         aDeclared := #[("suit", 1, h % 2, 24)] } : DealOut)
+         aDeclared := #[("suit", 1, h % 2, 24)]
+         games := (Array.range 6).map fun k => if h % 2 == 1 && k == 0 then { deal := i, seatsA := #[true, false, false] } else
+           { deal := i, seatsA := (Array.range 3).map fun s => (s == k % 3) == (k < 3), declarer := some (h % 3)
+             bid := 18 + k, contract := "clubs-hand", won := k % 2 == 0, overbid := k == 5, cardPoints := 60 + k
+             points := #[Int.ofNat k - 3, 40, 0] } } : DealOut)
     ({ job := j, deals, openResult := Json.mkObj [("summary", Json.mkObj [("correct", Lean.toJson (3 : Nat))])]
        seconds := 1.5 } : JobOut)
   Json.mkObj [("kind", Json.str "tournament-shard"), ("shard", Lean.toJson k), ("shards", Lean.toJson n),
@@ -1309,6 +1407,31 @@ def testShards : TestM Unit := do
   check "tournament: ratings of everyone" ((arrOf (Tournament.get play ["ratings"])).size == 4)
   check "tournament: ratings per game type" ((arrOf (Tournament.get play ["by_game", "null"])).size == 3)
   check "tournament: every pair" ((arrOf (Tournament.get play ["pairs"])).size == 6)
+  let ranking := arrOf (Tournament.get play ["ranking"])
+  check "tournament: ranking of everyone" (ranking.map (natOf <| Tournament.get · ["rank"]) == #[1, 2, 3, 4])
+  -- beta plays suit games only, gamma suit and null: everyone meets everyone
+  check "tournament: every opponent counts once" (ranking.all fun r =>
+    ["wins", "losses", "equal", "undecided"].foldl (fun acc k => acc + natOf (Tournament.get r [k])) 0 == 3)
+  check "tournament: the outcome of every pair" ((arrOf (Tournament.get play ["pairs"])).all fun p =>
+    ["win", "loss", "equal", "undecided"].contains (strOf (Tournament.get p ["outcome"])))
+  -- the games: in the shards always, in the merged results on request
+  check "tournament: no games without --game-records" (Tournament.get res ["game_records"] == .null)
+  let withGames := merge #[fakeShard 1 2 subs, fakeShard 0 2 subs] (records := true)
+  check "tournament: the games do not depend on the shards"
+    (strip withGames == strip (merge #[fakeShard 0 1 subs] (records := true)))
+  let games := arrOf (Tournament.get (withGames.toOption.getD .null) ["game_records"])
+  let columns := arrOf (Tournament.get (withGames.toOption.getD .null) ["game_columns"])
+  check "tournament: every game" (games.size == 6 * ((6 + 3) * 7 + 3 * 5) &&
+    games.all fun g => (arrOf g).size == columns.size) s!"{games.size}"
+  let rec1 : GameRecord := { deal := 4, seatsA := #[false, true, false], declarer := some 2, bid := 23, contract := "null"
+                             won := true, overbid := true, cardPoints := 7, points := #[0, -5, 73] }
+  let passed : GameRecord := { deal := 4, seatsA := #[true, false, true] }
+  check "tournament: a game is read back" ([rec1, passed].all fun g => GameRecord.ofRow (Json.arr (g.row "a" "b")) == g)
+  check "tournament: a passed deal has no declarer" ((passed.row "x" "y")[4]! == .null && (passed.row "x" "y")[7]! == .null
+    && (passed.row "x" "y")[2]! == Json.str "y")
+  let bare := (fakeShard 0 1 subs).setObjVal! "jobs" (Json.arr ((arrOf (Tournament.get (fakeShard 0 1 subs) ["jobs"])).map
+    (·.setObjVal! "games" (Json.arr #[]))))
+  check "tournament: shards without games" ((merge #[bare]).toOption.isSome && (merge #[bare] true).toOption.isNone)
   let alpha := (arrOf (Tournament.get res ["submissions"]))[0]!
   check "tournament: counters summed over the shards" (natOf (Tournament.get alpha ["failures"]) == 1 &&
     natOf (Tournament.get alpha ["leagues", "play", "invalid"]) == 1)
@@ -1671,6 +1794,7 @@ def main : IO UInt32 := do
     testSandbox
     testSite
     testRatings
+    testRanking
     testCrossPlay
     testShards
     testPlay).run {}
