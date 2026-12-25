@@ -26,7 +26,7 @@ path = "examples/random-python"
 [[submission]]
 name = "faustregel"
 repo = "https://github.com/phaleanopsis/faustregel"
-rev = "eb78886305ef879f63c3dc689cfab3b1450bc53a"
+rev = "d85fa9721b552c788cf960a91ee77c9bc19c94c7"
 
 [[submission]]
 name = "stammtisch"
