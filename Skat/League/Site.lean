@@ -336,6 +336,15 @@ def tournamentLeague (run : Json) (l : String) : Json := get run ["tournament", 
 def ratingsOf (lg : Json) : Array Json :=
   sortBy (arr (get lg ["ratings"])) fun r => num? (get r ["rating"])
 
+/-- The ranking (Copeland and Nash), first to last; empty for tournaments before it existed. -/
+def rankingOf (lg : Json) : Array Json := arr (get lg ["ranking"])
+
+/-- The ratings in the order of the ranking, without one from the best rating down. -/
+def rankedOf (lg : Json) : Array Json :=
+  let rs := ratingsOf lg
+  if (rankingOf lg).isEmpty then rs else
+  (rankingOf lg).filterMap fun p => rs.find? fun r => get r ["name"] == get p ["name"]
+
 def isHouse (name : String) : Bool := name == "house agent"
 
 /-- The name of a participant, linked to its page (the house agent is not a submission). -/
@@ -376,8 +385,21 @@ def forest (r : Json) (lo hi : Float) : String :=
   s!"<line class=\"ci\" x1=\"{x (v "ci_low")}\" x2=\"{x (v "ci_high")}\" y1=\"10\" y2=\"10\"/>" ++
   s!"<circle class=\"dot\" cx=\"{x (v "rating")}\" cy=\"10\" r=\"4.5\"/></g></svg></td>"
 
+/-- Copeland scores with the results they count, and Nash averages. -/
+def rankingTable (root : String) (lg : Json) : String :=
+  if (rankingOf lg).isEmpty then "" else
+  table ["Rank", "Participant", "Copeland", "Won", "Lost", "Equal", "Undecided", "Nash average",
+      "95% interval", "Share of the mix"]
+    ((rankingOf lg).map fun r =>
+      [numCell (get r ["rank"]), cell (participantHtml root (str (get r ["name"]))),
+       numCell (get r ["copeland"]), numCell (get r ["wins"]), numCell (get r ["losses"]),
+       numCell (get r ["equal"]), numCell (get r ["undecided"]), numCell (get r ["nash", "score"]),
+       cell s!"[{esc (fmt (get r ["nash", "ci_low"]))}, {esc (fmt (get r ["nash", "ci_high"]))}]"
+         (num? (get r ["nash", "ci_low"])),
+       numCell (get r ["nash", "weight"])])
+
 def ratingsTable (root : String) (run lg : Json) : String :=
-  let rs := ratingsOf lg
+  let rs := rankedOf lg
   let (lo, hi) := ciRange rs
   -- the house agent has no entry in the submissions: no model size
   let model (n : Json) : String :=
@@ -393,7 +415,7 @@ def ratingsTable (root : String) (run lg : Json) : String :=
 def byGameRatings (root : String) (lg : Json) : String :=
   let games := fields (get lg ["by_game"])
   if games.isEmpty then "" else
-  let names := (ratingsOf lg).map (fun x => str (get x ["name"]))
+  let names := (rankedOf lg).map (fun x => str (get x ["name"]))
   "<h3>Ratings by game type</h3>\n" ++
   table (["Participant"] ++ games.map (·.1))
     (names.map fun n =>
@@ -404,13 +426,17 @@ def byGameRatings (root : String) (lg : Json) : String :=
 
 /-- Mean difference of row minus column, from the pairs of the league. -/
 def headToHead (root : String) (lg : Json) : String := Id.run do
-  let names := (ratingsOf lg).map (fun x => str (get x ["name"]))
+  let names := (rankedOf lg).map (fun x => str (get x ["name"]))
   let pairs := arr (get lg ["pairs"])
+  -- "equal" and "undecided" are the same from both sides
+  let open_ (p : Json) : String :=
+    let o := str (get p ["outcome"])
+    if o == "equal" || o == "undecided" then s!", {o}" else ""
   let find (a b : String) : Option (Float × String × String) :=
     match pairs.find? (fun p => str (get p ["a"]) == a && str (get p ["b"]) == b) with
-    | some p => (num? (get p ["mean"])).map (·, fmt (get p ["mean"]), fmt (get p ["stderr"]))
+    | some p => (num? (get p ["mean"])).map (·, fmt (get p ["mean"]), fmt (get p ["stderr"]) ++ open_ p)
     | none => (pairs.find? (fun p => str (get p ["a"]) == b && str (get p ["b"]) == a)).bind fun p =>
-      (num? (get p ["mean"])).map fun m => (-m, toString (rnd (-m)), fmt (get p ["stderr"]))
+      (num? (get p ["mean"])).map fun m => (-m, toString (rnd (-m)), fmt (get p ["stderr"]) ++ open_ p)
   let rows := names.map fun a =>
     [cell (participantHtml root a)] ++ names.toList.map fun b =>
       if a == b then cell "<span class=\"muted\">·</span>" else
@@ -420,7 +446,8 @@ def headToHead (root : String) (lg : Json) : String := Id.run do
         cell s!"<span class=\"{cls}\">{esc ms}</span> <span class=\"muted\">± {esc se}</span>" (some m)
       | none => cell "–"
   return "<h3>Head to head</h3>\n<p class=\"muted\">Points per seat-game of the row minus the " ++
-    "column in their duplicate match, ± standard error.</p>\n" ++
+    "column in their duplicate match, ± standard error. “Undecided”: the 95% interval contains 0; " ++
+    "“equal”: it also lies within the margin of equal strength.</p>\n" ++
     table (["Row − column"] ++ names.toList) rows
 
 /-- The CSS colour of categorical slot `k` (0 to 7). -/
@@ -509,6 +536,14 @@ def historyTable (root : String) (runs : Array Run) (l : String) : String := Id.
       match (arr (get (tournamentLeague r.json l) ["ratings"])).find? (fun x => str (get x ["name"]) == n) with
       | some x => ratingCell x
       | none => cell "–")
+
+def rankingBlurb (root : String) (lg : Json) : String :=
+  if (rankingOf lg).isEmpty then "" else
+  s!"<p class=\"muted\">Ranked by the Copeland score: +1 for every opponent beaten and −1 for every " ++
+  "opponent lost to, by the 95% interval of the mean difference; an opponent counts 0 if the interval " ++
+  s!"contains 0 (equal if it lies within ±{esc (fmt (get lg ["equal_margin"]))} points, otherwise undecided). " ++
+  "The Nash average is the expected lead, in points per seat-game, against the equilibrium mix of the " ++
+  s!"participants; see <a href=\"{root}methods.html#ranking\">Methods</a>.</p>\n"
 
 def tournamentBlurb (root : String) (lg : Json) : String :=
   s!"<p class=\"muted\">Rating: Seeger-Fabian points per seat-game better than the house agent, " ++
@@ -609,7 +644,7 @@ def indexPage (repoUrl : String) (runs : Array Run) : String :=
       String.join ((leagueTitles.drop 1).map fun (l, t) =>
         let lg := tournamentLeague run l
         if lg == .null then matchSection "" l t run else
-        s!"<section id=\"{l}\"><h2>{esc t}</h2>\n" ++ tournamentBlurb "" lg ++ ratingsTable "" run lg ++
+        s!"<section id=\"{l}\"><h2>{esc t}</h2>\n" ++ rankingBlurb "" lg ++ rankingTable "" lg ++ tournamentBlurb "" lg ++ ratingsTable "" run lg ++
         s!"<p><a href=\"leagues/{l}.html\">Ratings by game type, head to head and history</a></p>\n" ++
         "</section>\n" ++ matchSection "" l s!"{t}: against the house agent" run) ++
       "<section id=\"submissions\"><h2>Submissions</h2>\n" ++ submissionsTable "" repoUrl run ++ "</section>\n")
@@ -708,7 +743,7 @@ def runsPage (runs : Array Run) : String :=
        numCell (get cfg ["positions"]), numCell (get cfg ["deals"]),
        cell (esc (str (get cfg ["sandbox", "runtime"])))]))
 
-/-- A league page: the latest tournament's ratings, by game type, head to head, history. -/
+/-- A league page: the latest tournament's ranking, ratings, by game type, head to head, history. -/
 def leaguePage (runs : Array Run) (l : String) : String :=
   let title := ((leagueTitles.lookup l).getD l)
   match (runs.filter fun r => tournamentLeague r.json l != .null).back? with
@@ -720,6 +755,8 @@ def leaguePage (runs : Array Run) (l : String) : String :=
   | some r =>
     let lg := tournamentLeague r.json l
     page "../" title (runSummary r.json r.file "../" ++ s!"<p class=\"muted\">{esc (leagueBlurb l)}</p>\n" ++
+      (if (rankingOf lg).isEmpty then "" else
+        "<h2 id=\"ranking\">Ranking</h2>\n" ++ rankingBlurb "../" lg ++ rankingTable "../" lg) ++
       "<h2 id=\"ratings\">Ratings</h2>\n" ++ tournamentBlurb "../" lg ++ ratingsTable "../" r.json lg ++
       byGameRatings "../" lg ++ headToHead "../" lg ++
       "<h2 id=\"history\">History</h2>\n" ++ historyChart runs l ++ historyTable "../" runs l ++

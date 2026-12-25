@@ -69,6 +69,32 @@ submission that fails in one shard only. In the play league every game
 type is a match of its own (a <em>stratum</em>), on the game types both sides of the pair
 support; in the bidding and full leagues the deals are one stratum.</p>
 
+<h2 id="ranking">Ranking</h2>
+<p>The rating below is close to an average lead over the field, so a large win over a weak
+opponent can outweigh a loss to a strong one. The ranking of a league therefore uses two scores
+that do not depend on that average. Both use the mean difference of every pair in its own match
+(<a href="#ratings">head to head</a>).</p>
+<ul>
+<li><strong>Copeland score</strong> (the main ranking): for every opponent +1 if the 95% interval of
+the mean difference is above 0, −1 if it is below 0, and 0 otherwise, added up. A 0 is
+<em>equal</em> if the interval lies within ±1 point per seat-game and <em>undecided</em> if it does
+not, so that more deals could still show a difference. Participants with the same score are
+ordered by the results among themselves, then by the rating.</li>
+<li><strong>Nash average</strong>: take the mean differences as a game in which two players each
+pick a participant and one gets the lead of its pick over the other's. The score of a participant
+is its expected lead against the equilibrium mix of this game, in points per seat-game; if there
+are several equilibria, the one of maximum entropy (the most even mix) counts. The best possible
+score is 0, which every participant in the mix has; <em>share of the mix</em> is its weight. A participant that
+beats all others is the whole mix. Copies of a participant share its weight, and large wins over
+participants outside the mix do not help.</li>
+<li><strong>Intervals</strong>: the bootstrap over deals of the ratings, with the same resampled
+deals; every replicate has an equilibrium of its own. The Nash average can jump from one
+equilibrium to another when results are close, which shows as a wide interval. A pair with a
+single deal in a game type has no spread to resample and is undecided.</li>
+<li>In the play league two participants without a common game type do not meet. Such a pair does not
+count in the Copeland score; the Nash average uses the difference of their ratings.</li>
+</ul>
+
 <h2 id="ratings">Ratings</h2>
 <p>For a pair (<i>a</i>, <i>b</i>) and a deal, <i>d</i> is the Seeger-Fabian points per seat-game
 of <i>a</i> minus those of <i>b</i>, over the six seatings. The <strong>rating</strong> <i>r</i>

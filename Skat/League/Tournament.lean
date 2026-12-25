@@ -1,5 +1,6 @@
 import Skat.League.Run
 import Skat.League.Rating
+import Skat.League.Ranking
 
 /-!
 # Tournaments
@@ -20,11 +21,15 @@ every deal in all six seatings) on the same deals as every other pair.
   the points of both sides) and `merge` puts any set of shards that covers every
   job together, in a canonical order: the merged results are the same for any
   number of shards.
+* **Games.** A shard also keeps every game (`GameRecord`): deal, seats, declarer,
+  bid, contract, result and points per seat, so that other evaluations need no
+  replay. `merge` puts them into the merged results on request (`records`).
 * **Ratings.** `merge` fits the ratings of every league and game type with
   `Skat.League.Rating.rate` (bootstrap seeded by the tournament seed), and
   reports every pair's mean difference (head to head) and, for every
   submission, the match against the house agent in the shape of the results of
-  `skat-league run`.
+  `skat-league run`. Next to the ratings it reports the ranking of every league
+  by Copeland scores and the Nash averages (`Skat.League.Ranking.rank`).
 * **How many deals.** `plan` derives the deals per league from the previous
   tournament: enough that the standard error of a pair's mean difference is a
   fixed fraction of the typical gap between neighbouring ratings, clamped, and
@@ -218,6 +223,55 @@ def Declared.ofJson (j : Json) : Declared :=
 
 def Declared.total (d : Declared) : Nat × Nat := d.foldl (fun (n, w) (_, n', w', _) => (n + n', w + w')) (0, 0)
 
+/-- One game of a pair, enough to evaluate it later without playing it again. -/
+structure GameRecord where
+  deal : Nat
+  /-- Per seat (forehand, middlehand, rearhand): does side `a` sit there, else `b`? -/
+  seatsA : Array Bool
+  /-- Seat of the declarer; `none` for a passed deal. -/
+  declarer : Option Nat := none
+  bid : Nat := 0
+  /-- The declared contract, e.g. `clubs-hand`. -/
+  contract : String := ""
+  won : Bool := false
+  overbid : Bool := false
+  /-- Card points of the declarer. -/
+  cardPoints : Nat := 0
+  /-- Seeger-Fabian points by seat. -/
+  points : Array Int := #[0, 0, 0]
+deriving Inhabited, BEq, Repr
+
+def GameRecord.ofDeal (deal : Nat) (r : DealRecord) (seatsA : List Seat) : GameRecord :=
+  let g : GameRecord := { deal, seatsA := (Array.range 3).map fun k => seatsA.contains (seatOf k)
+                          points := r.tournamentPoints }
+  match r.declarer, r.contract, r.result with
+  | some d, some c, some res =>
+    { g with declarer := some d.val, bid := r.bid, contract := gameName c, won := res.won
+             overbid := res.overbid, cardPoints := res.declarerPoints }
+  | _, _, _ => g
+
+/-- The names of the entries of `GameRecord.row`. -/
+def GameRecord.columns : Array String :=
+  #["deal", "forehand", "middlehand", "rearhand", "declarer", "bid", "contract", "won", "overbid",
+    "card_points", "points_forehand", "points_middlehand", "points_rearhand"]
+
+/-- A game as a row, with `a` and `b` as the names of the sides; a passed deal has no
+declarer, contract and result (`null`). -/
+def GameRecord.row (g : GameRecord) (a b : String) : Array Json :=
+  let played (j : Json) : Json := if g.declarer.isSome then j else .null
+  #[Lean.toJson g.deal] ++ g.seatsA.map (fun x => Json.str (if x then a else b)) ++
+    #[Lean.toJson g.declarer, Lean.toJson g.bid, played (Json.str g.contract), played (.bool g.won),
+      played (.bool g.overbid), played (Lean.toJson g.cardPoints)] ++ g.points.map Lean.toJson
+
+/-- Read a row with the sides named `a` and `b` (as the shards write it). -/
+def GameRecord.ofRow (j : Json) : GameRecord :=
+  let xs := arrOf j
+  let at_ (k : Nat) : Json := xs[k]?.getD .null
+  { deal := natOf (at_ 0), seatsA := #[1, 2, 3].map fun k => at_ k == Json.str "a"
+    declarer := (at_ 4).getNat?.toOption, bid := natOf (at_ 5), contract := strOf (at_ 6)
+    won := at_ 7 == .bool true, overbid := at_ 8 == .bool true, cardPoints := natOf (at_ 9)
+    points := #[10, 11, 12].map fun k => intOf (at_ k) }
+
 /-- One deal of a pair in all six seatings. -/
 structure DealOut where
   i : Nat
@@ -228,6 +282,8 @@ structure DealOut where
   passed : Nat
   aDeclared : Declared := #[]
   bDeclared : Declared := #[]
+  /-- The six games. -/
+  games : Array GameRecord := #[]
 deriving Inhabited
 
 /-- `a` minus `b`, in points per seat-game. -/
@@ -244,7 +300,8 @@ def DealOut.ofArena (i : Nat) (a b : SideStats) (passed : Nat)
     let won := if res.won then 1 else 0
     if seatsA.contains d then ad := ad.add k 1 won res.score else bd := bd.add k 1 won res.score
   return { i, aPoints := a.points, bPoints := b.points, aSeats := a.seatGames, bSeats := b.seatGames
-           passed, aDeclared := ad, bDeclared := bd }
+           passed, aDeclared := ad, bDeclared := bd
+           games := games.map fun (r, seatsA) => .ofDeal i r seatsA }
 
 /-- The results of a job. -/
 structure JobOut where
@@ -263,14 +320,17 @@ def JobOut.json (o : JobOut) : Json :=
     (if o.job.league == "open" then [("open", o.openResult)] else
       [("deals", Json.arr (o.deals.map fun d => Json.arr #[Lean.toJson d.i, Lean.toJson d.aPoints,
           Lean.toJson d.bPoints, Lean.toJson d.aSeats, Lean.toJson d.bSeats, Lean.toJson d.passed])),
-       ("a_declared", ad.json), ("b_declared", bd.json)]) ++
+       ("a_declared", ad.json), ("b_declared", bd.json),
+       ("games", Json.arr (o.deals.flatMap fun d => d.games.map fun g => Json.arr (g.row "a" "b")))]) ++
     [("seconds", Lean.toJson (round2 o.seconds))])
 
 /-- Read a job's results; the declared games are kept on the first deal. -/
 def JobOut.ofJson (j : Json) : JobOut :=
+  let games := (arrOf (get j ["games"])).map GameRecord.ofRow
   let deals := (arrOf (get j ["deals"])).map fun d =>
     let xs := arrOf d
-    ({ i := natOf xs[0]!, aPoints := intOf xs[1]!, bPoints := intOf xs[2]!, aSeats := natOf xs[3]!
+    ({ games := games.filter (·.deal == natOf xs[0]!)
+       i := natOf xs[0]!, aPoints := intOf xs[1]!, bPoints := intOf xs[2]!, aSeats := natOf xs[3]!
        bSeats := natOf xs[4]!, passed := natOf xs[5]! } : DealOut)
   let deals := if deals.isEmpty then deals else deals.modify 0 fun d =>
     { d with aDeclared := Declared.ofJson (get j ["a_declared"])
@@ -376,6 +436,18 @@ def ratingsJson (ps : Array Participant) (strata : Array Rating.Stratum) (boot s
   Json.arr ((ps.zipIdx.filterMap fun (p, k) => rated[k]!.map (p.name, ·, deals k)).map
     fun (n, r, d) => ratedJson n r d)
 
+/-- The ranking, first to last: Copeland score with the results it counts, Nash average
+with its interval and the share in the equilibrium mix. -/
+def rankingJson (ps : Array Participant) (r : Ranking.Ranking) : Json :=
+  Json.arr (r.places.zipIdx.map fun (p, k) =>
+    Json.mkObj [("name", Json.str ps[p.who]!.name), ("rank", Lean.toJson (k + 1)),
+      ("copeland", Lean.toJson p.copeland), ("wins", Lean.toJson p.wins),
+      ("losses", Lean.toJson p.losses), ("equal", Lean.toJson p.equal),
+      ("undecided", Lean.toJson p.undecided),
+      ("nash", Json.mkObj [("score", Lean.toJson (round2 p.nash.rating)),
+        ("stderr", Lean.toJson (round2 p.nash.stderr)), ("ci_low", Lean.toJson (round2 p.nash.lo)),
+        ("ci_high", Lean.toJson (round2 p.nash.hi)), ("weight", Lean.toJson (round2 p.weight))])])
+
 /-- The match of a submission against the house agent, in the shape of `runMatch`. -/
 def vsHouse (l : String) (strataNames : Array String) (outs : Array JobOut) (name : String)
     (counters : LeagueCounters) : Json := Id.run do
@@ -423,7 +495,7 @@ def helloOf (s : Json) : Option Hello := do
   some { protocol := version, name := strOf (get s ["name"]), capabilities := strs "capabilities"
          games, patterns }
 
-/-- One league of the tournament: ratings, ratings per stratum, every pair. -/
+/-- One league of the tournament: ranking, ratings, ratings per stratum, every pair. -/
 def leagueJson (s : Settings) (l : String) (ps : Array Participant) (outs : Array JobOut) : Json :=
   let sts := strata s l
   let idx (n : String) : Nat := (ps.findIdx? (·.name == n)).getD 0
@@ -435,20 +507,28 @@ def leagueJson (s : Settings) (l : String) (ps : Array Participant) (outs : Arra
     { deals := (prs.map fun (_, _, ds) => ds.size).foldl max 0, pairs := prs }
   let all := sts.map stratum
   let bootSeed := (fnv s!"{s.seed}/{l}/bootstrap").toNat
+  -- the seed of the ratings: both use the same resampled deals
+  let ranking := Ranking.rank ps.size all s.boot bootSeed
   let pairJson := ps2.filterMap fun (a, b) =>
     let per := sts.filterMap fun st =>
       let ds := pairDiffs outs l st a.name b.name
       if ds.isEmpty then none else some (st, ds)
     if per.isEmpty then none else
     let ds := per.flatMap (·.2)
+    let lead := ranking.leads.find? fun x => x.i == idx a.name && x.j == idx b.name
+    let ofLead (f : Ranking.Lead → Json) : Json := (lead.map f).getD .null
     some (Json.mkObj [("a", Json.str a.name), ("b", Json.str b.name), ("deals", Lean.toJson ds.size),
       ("mean", Lean.toJson (round2 (Rating.mean ds))), ("stderr", Lean.toJson (round2 (Rating.stdError ds))),
       ("sd", Lean.toJson (round2 (Rating.stdDev ds))),
+      ("ci_low", ofLead fun x => Lean.toJson (round2 x.diff.lo)),
+      ("ci_high", ofLead fun x => Lean.toJson (round2 x.diff.hi)),
+      ("outcome", ofLead fun x => Json.str x.outcome.name),
       ("by_game", Json.mkObj (per.toList.map fun (st, ds) => (st, meanErrJson ds)))])
   let seconds := (outs.filter (·.job.league == l)).foldl (fun acc o => acc + o.seconds) 0.0
   let dealsRun := (outs.filter (·.job.league == l)).foldl (fun acc o => acc + o.deals.size) 0
   Json.mkObj [("participants", Json.arr (ps.map (Json.str ·.name))), ("strata", Lean.toJson sts),
     ("deals_per_stratum", Lean.toJson (s.dealsOf l)),
+    ("ranking", rankingJson ps ranking), ("equal_margin", Lean.toJson Ranking.equalMargin),
     ("ratings", ratingsJson ps all s.boot bootSeed),
     ("by_game", if sts.size ≤ 1 then Json.mkObj [] else
       Json.mkObj (sts.toList.zip all.toList |>.map fun (st, x) =>
@@ -457,11 +537,27 @@ def leagueJson (s : Settings) (l : String) (ps : Array Participant) (outs : Arra
     ("deal_seconds", Lean.toJson (round2 (seconds / (max 1 dealsRun).toFloat)))]
 
 /--
-Merge the outputs of the shards of one tournament (any order) into results in
-the shape of `skat-league run` plus `tournament`. Fails if the shards do not
-belong together or a job is missing.
+Every game of the jobs, in the canonical order of the jobs: league, game type and then the
+columns of `GameRecord`, with the names of the participants by seat.
 -/
-def merge (shards : Array Json) : Except String Json := do
+def gameRecords (expected : Array Job) (outs : Array JobOut) : Except String (Array Json) := do
+  let byKey : Std.HashMap String JobOut := outs.foldl (fun m o => m.insert o.job.key o) {}
+  let mut rows := #[]
+  for j in expected do
+    if j.league == "open" then continue
+    let some o := byKey[j.key]? | throw s!"no results for job {j.key}"
+    for d in o.deals do
+      if d.games.size != 6 then throw s!"job {j.key} has no records of its games"
+      rows := rows ++ d.games.map fun g =>
+        Json.arr (#[Json.str j.league, Json.str j.stratum] ++ g.row j.a j.b)
+  return rows
+
+/--
+Merge the outputs of the shards of one tournament (any order) into results in
+the shape of `skat-league run` plus `tournament`, with `records` also every
+game. Fails if the shards do not belong together or a job is missing.
+-/
+def merge (shards : Array Json) (records : Bool := false) : Except String Json := do
   let some first := shards[0]? | throw "no shards"
   let n := natOf (get first ["shards"])
   let cfg := get first ["config"]
@@ -539,7 +635,12 @@ def merge (shards : Array Json) : Except String Json := do
   let leagues := (matchLeagues.filter s.leagues.contains).toList.map fun l =>
     (l, leagueJson s l (participants l ok) outs)
   let dates := (byIndex.map (fun x => strOf (get x ["date"]))).qsort (· < ·)
-  return Json.mkObj [("kind", Json.str "tournament"), ("protocol", get first ["protocol"]),
+  let games ← if records then do
+      let rows ← gameRecords expected outs
+      pure [("game_columns", Lean.toJson (#["league", "stratum"] ++ GameRecord.columns)),
+        ("game_records", Json.arr rows)]
+    else pure []
+  return Json.mkObj ([("kind", Json.str "tournament"), ("protocol", get first ["protocol"]),
     ("lean", get first ["lean"]), ("date", Json.str (dates.back?.getD "")),
     ("commit", get first ["commit"]),
     ("config", Json.mkObj ((fieldsOf cfg) ++ [("shards", Lean.toJson n),
@@ -547,7 +648,7 @@ def merge (shards : Array Json) : Except String Json := do
     ("submissions", Json.arr merged),
     ("tournament", Json.mkObj [("boot", Lean.toJson s.boot), ("leagues", Json.mkObj leagues),
       ("open_seconds", Lean.toJson (round2 ((outs.filter (·.job.league == "open")).foldl
-        (fun acc o => max acc o.seconds) 0.0)))])]
+        (fun acc o => max acc o.seconds) 0.0)))])] ++ games)
 
 /-! ## Planning -/
 

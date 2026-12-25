@@ -46,7 +46,8 @@ structure Options where
   engines : Array String := #[]
   playCfg : Play.Config := {}
   noOpen : Bool := false
-  /-- `crossplay`: most games without asking (`--max-games`), keep every game (`--game-records`). -/
+  /-- `crossplay`: most games without asking (`--max-games`); `crossplay`, `tournament` and `merge`:
+  every game in the results (`--game-records`). -/
   maxGames : Nat := 20000
   gameRecords : Bool := false
 deriving Inhabited
@@ -68,7 +69,7 @@ commands:
   assets        download, check and put into place the assets of the submissions
   changed       list the registry entries that are new or changed against --base FILE
   tournament    every pair of the house agent and the submissions in the match leagues,
-                with ratings (--shard K/N runs one shard and writes its raw results)
+                with ranking and ratings (--shard K/N runs one shard and writes its raw results)
   merge         merge the shards of a tournament (--shards DIR) into results with ratings
   plan          deals per league and shards of a tournament, from the last one (--previous)
   crossplay     the play league with every assignment of the participants to the seats:
@@ -122,6 +123,8 @@ tournament, merge and plan:
   --boot N           bootstrap replicates of the ratings (default 1000)
   --shard K/N        run shard K (from 0) of N and write its raw results to --json
   --shards DIR       the raw results of all shards (merge)
+  --game-records     put every game into the JSON results (tournament, merge); the raw results
+                     of a shard always have them
   --previous FILE    results of the last tournament (plan)
   --target-se X      aim for this standard error of a pair's mean difference (plan)
   --se-ratio X       ... or this fraction of the median gap between ratings (default 0.25)
@@ -565,12 +568,20 @@ where fields (j : Json) : List (String × Json) := match j with
 
 def fmtF (x : Float) : String := toString (round2 x)
 
-/-- The ratings of a tournament as Markdown tables. -/
+/-- The ranking and the ratings of a tournament as Markdown tables. -/
 def tournamentMarkdown (res : Json) : String := Id.run do
   let mut out := ""
   for (l, title) in [("play", "Play league"), ("bidding", "Bidding league"), ("full", "Full league")] do
     let lg := get res ["tournament", "leagues", l]
     if lg == .null then continue
+    out := out ++ s!"\n\n### {title}: ranking\n\nCopeland score: opponents beaten minus opponents lost to, " ++
+      "by the 95% interval of the mean difference. Nash: expected points per seat-game against the " ++
+      "equilibrium mix of the participants.\n\n" ++
+      table ["Rank", "Participant", "Copeland", "Won", "Lost", "Equal", "Undecided", "Nash", "95% interval", "Share of the mix"]
+        ((Tournament.arrOf (get lg ["ranking"])).map fun r =>
+          [fmt (get r ["rank"]), fmt (get r ["name"]), fmt (get r ["copeland"]), fmt (get r ["wins"]),
+           fmt (get r ["losses"]), fmt (get r ["equal"]), fmt (get r ["undecided"]), fmt (get r ["nash", "score"]),
+           s!"[{fmt (get r ["nash", "ci_low"])}, {fmt (get r ["nash", "ci_high"])}]", fmt (get r ["nash", "weight"])])
     let ratings := match get lg ["ratings"] with | .arr xs => xs | _ => #[]
     let sorted := ratings.qsort fun a b => Tournament.floatOf (get a ["rating"]) > Tournament.floatOf (get b ["rating"])
     out := out ++ s!"\n\n### {title}: ratings\n\nPoints per seat-game better than the house agent, " ++
@@ -583,7 +594,7 @@ def tournamentMarkdown (res : Json) : String := Id.run do
   return out
 
 def mergeAndWrite (o : Options) (shards : Array Json) : IO UInt32 := do
-  let res ← match Tournament.merge shards with
+  let res ← match Tournament.merge shards o.gameRecords with
     | .ok r => pure r
     | .error e => throw (IO.userError s!"merge: {e}")
   if let some f := o.json then IO.FS.writeFile f (res.pretty ++ "\n")

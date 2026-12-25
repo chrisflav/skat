@@ -100,7 +100,11 @@ match league, every pair of participants (the house agent and the submissions th
 it) plays a duplicate match on the same deals, and every participant gets a **rating**
 (`Skat/League/Rating.lean`): points per seat-game better than the house agent, fitted by least
 squares to all pairwise per-deal differences (the score-difference form of Bradley–Terry), with a
-95% interval from a seeded bootstrap over deals. Ratings are reported per league and per game
+95% interval from a seeded bootstrap over deals. The participants are **ranked**
+(`Skat/League/Ranking.lean`) by their Copeland score, the opponents beaten minus the opponents
+lost to by the 95% interval of the mean difference, and also get a Nash average, the expected lead
+against the maximum-entropy equilibrium mix of the participants: unlike the rating, neither
+rewards large wins over weak opponents. Ratings are reported per league and per game
 type, with a head-to-head table of every pair; deal `i` depends on the seed, league, game type
 and `i` only, so a tournament is reproducible and can be split into shards that are merged
 afterwards with the same results. The number of deals follows from the spread of the results
@@ -296,7 +300,11 @@ A tournament runs the same way, in one piece or in shards:
 `--deals N` (or `--deals-play N`, ...) fixes the deals per pair and game type instead of a plan,
 `--chunk` the deals per job and `--boot` the bootstrap replicates; the results are those of
 `run` (every submission against the house agent) plus `tournament` with the ratings, and the
-site shows them on its league pages.
+site shows them on its league pages. The raw results of a shard have every game: deal, participant
+in each seat, declarer, bid, contract, result and points per seat. With `--game-records`, `merge` and
+`tournament` put them into the JSON results as `game_records`, one row per game with the columns
+`game_columns`. The results published on the site do not have them, as they would grow by 6 games per
+deal, pair and game type; the workflow keeps the shards as artifacts for 90 days.
 
 ### CI and security
 

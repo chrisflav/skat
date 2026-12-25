@@ -209,6 +209,10 @@ jobs:
           cat tournament.md >> "$GITHUB_STEP_SUMMARY"
           jq -e '[.submissions[] | select(.error)] | length == 0' tournament.json
           jq -e '.tournament.leagues.play.ratings | length == 4' tournament.json
+          jq -e '.tournament.leagues.play.ranking | length == 4' tournament.json
+          # the shards have every game: 6 per deal and pair
+          .lake/build/bin/skat-league merge --shards tshards --game-records --json records.json > /dev/null
+          jq -e '(.game_records | length) == 6 * ([.tournament.leagues[].pairs[].deals] | add)' records.json
           jq -e '[.submissions[] | select(.name == "asset-submission") | .assets.bytes] == [4601]' tournament.json
 
       - name: No container is left
