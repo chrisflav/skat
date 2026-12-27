@@ -237,11 +237,11 @@ def rank (m : Nat) (strata : Array Stratum) (boot seed : Nat) : Ranking := Id.ru
     let (s, g') := resample strata g
     g := g'
     let ps := pairMeans s
-    diffs := (diffs.zip ps).map fun (xs, p) => xs.push p.mean
+    diffs := (diffs.zip ps).map fun (xs, p) => if p.n == 0 then xs else xs.push p.mean
     let b := leadMatrix who ps (fit m ps)
     scores := (scores.zip (against b (nash b))).map fun (xs, x) => xs.push x
   let spread (p : PairMean) : Bool := boot > 0 && strata.all fun s =>
-    s.pairs.all fun (i, j, ds) => i != p.i || j != p.j || ds.size ≥ 2
+    s.pairs.all fun (i, j, ds) => i != p.i || j != p.j || (played ds).size ≥ 2
   let leads := (pairs.zip diffs).map fun (p, xs) =>
     let diff := rated p.mean xs
     { i := p.i, j := p.j, diff
