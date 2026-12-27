@@ -58,5 +58,7 @@ structure Agent where
   observe : Event → IO Unit := fun _ => pure ()
   /-- The game is over. -/
   finish : GameResult → IO Unit := fun _ => pure ()
+  /-- The seat is not needed any longer although the deal was not finished (it only bid). -/
+  stop : IO Unit := pure ()
 
 end Skat

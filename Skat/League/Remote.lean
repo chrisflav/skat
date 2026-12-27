@@ -131,6 +131,9 @@ def linkAgent (c : Link) (hello : Hello) (tally : Tally) (table : String) (seed 
     finish := fun r => do
       finishTable (← seatRef.get) (resultJson r)
       house.finish r
+    stop := do
+      finishTable (← seatRef.get) .null
+      house.stop
   }
 
 /-- `linkAgent` for the submission behind `c`. -/
