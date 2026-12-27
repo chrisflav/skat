@@ -1,0 +1,290 @@
+import Skat.League.Store
+import Skat.League.CrossPlay
+
+/-!
+# What to play next
+
+The leaderboard plays whatever its store of games (`Skat.League.Store`) lacks,
+the most useful first, until its time is up.
+
+**Leagues.**
+
+* `play`: card play in games the harness sets up, one stratum per game type.
+  Every line-up of the participants that support all of the game type.
+* `cross`: bidding × card play. Every seat has a bidder and a player, which may
+  be different engines. Three bidders hold the auction, and all line-ups of
+  bidders that come to the same auction (the same answers, contract and
+  discard) share the games played after it.
+* `full`: whole deals, every pair of engines in all six seatings. The same
+  process bids and plays, as in a real game.
+
+**Line-ups.** All `n³` of them are too many for many engines. With *thinning*
+`m` only those with `a + b + c + deal ≡ 0 (mod m)` are played (`a`, `b`, `c`:
+the engines' positions). For `m = n` that is a Latin square: every engine is
+equally often in every seat and meets every other one equally often in every
+pair of seats, and `n` deals together have all line-ups. The play league always
+has the line-ups of at most two engines, which its pair ratings need.
+
+**New engines.** A deal remembers which engines are done with it. A new engine
+(or version) plays the line-ups it is part of on deals the others have
+finished, so it is compared on the same cards, and nobody else plays again.
+
+**Order.** First every engine gets the `first` deals of every league; then
+engines that joined late catch up, up to `catchUp` deals; then new deals for
+everyone. Within a step the leagues advance together, `cross` and `full` twice
+as fast as a game type of `play`. A submission that already caught up with
+another version within `restDays` only gets the first deals until then, so
+that frequent updates do not use up the time of the others.
+-/
+
+namespace Skat.League.Queue
+
+open Lean (Json)
+open Protocol AI
+open Store
+open Tournament (natOf strOf arrOf fieldsOf fnv dealSeed)
+
+def leagues : Array String := #["play", "cross", "full"]
+
+structure Settings where
+  /-- The leagues to play. -/
+  leagues : Array String := leagues
+  /-- Game types of the play league. -/
+  games : Array String := #["suit", "grand", "null"]
+  seed : Nat := 1
+  /-- Deals every new engine gets first (`cross` and `full`: twice as many). -/
+  first : Nat := 50
+  /-- Deals up to which a new engine catches up with the others (`cross` and `full`: twice). -/
+  catchUp : Nat := 500
+  /-- New deals (`cross` and `full`: twice); 0: only what is missing. -/
+  growth : Nat := 5000
+  restDays : Nat := 28
+  /-- Every line-up of players in `cross` instead of a Latin square. -/
+  allLineups : Bool := false
+deriving Inhabited
+
+/-- How fast a league advances. -/
+def weight (league : String) : Nat := if league == "play" then 1 else 2
+
+/-! ## Participants -/
+
+/-- An engine that takes part: the house agent (`hello = none`) or a submission. -/
+structure Member where
+  engine : Engine
+  hello : Option Hello := none
+deriving Inhabited
+
+def Member.id (m : Member) : String := m.engine.id
+
+/-- A league and game type with its participants. -/
+structure Group where
+  league : String
+  stratum : String
+  /-- The harness sets up games of this pattern (`play`). -/
+  pattern : Option Pattern := none
+  bidders : Array String := #[]
+  players : Array String
+deriving Inhabited
+
+def Member.can (m : Member) (league : String) : Bool := m.hello.all (capableOf · league)
+
+def Member.supports (m : Member) (p : Pattern) : Bool := m.hello.all (CrossPlay.supportsAll · p)
+
+/-- The groups in which there is something to compare. `ms`: the house agent first. -/
+def groups (s : Settings) (ms : Array Member) : Array Group :=
+  let play := s.games.filterMap fun g => (patternOf? g).map fun p =>
+    { league := "play", stratum := g, pattern := some p
+      players := (ms.filter fun m => m.can "play" && m.supports p).map (·.id) : Group }
+  let everything := #["suit", "grand", "null"].filterMap patternOf?
+  let cross : Group :=
+    { league := "cross", stratum := "deals", bidders := (ms.filter (·.can "bidding")).map (·.id)
+      players := (ms.filter fun m => m.can "play" && everything.all m.supports).map (·.id) }
+  let full : Group := { league := "full", stratum := "deals", players := (ms.filter (·.can "full")).map (·.id) }
+  (play ++ #[cross, full]).filter fun g => s.leagues.contains g.league && (g.players.size ≥ 2 || g.bidders.size ≥ 2)
+
+/-! ## Line-ups -/
+
+/-- The line-ups of `ids` with `a + b + c + deal ≡ 0 (mod m)`, and those that satisfy `keep`. -/
+def lineups (ids : Array String) (m deal : Nat) (keep : Lineup → Bool := fun _ => false) : Array Lineup :=
+  let n := ids.size
+  (Array.range (n * n * n)).filterMap fun k =>
+    let (a, b, c) := (k / (n * n), k / n % n, k % n)
+    let l := #[ids[a]!, ids[b]!, ids[c]!]
+    if (a + b + c + deal) % max 1 m == 0 || keep l then some l else none
+
+/-- The number of different engines. -/
+def distinct (l : Lineup) : Nat := l.toList.eraseDups.length
+
+/-- The line-ups of players of a group on a deal. -/
+def Group.playLineups (s : Settings) (g : Group) (deal : Nat) : Array Lineup :=
+  let n := g.players.size
+  match g.league with
+  | "play" => lineups g.players (if n ≤ 7 then 1 else n) deal (distinct · ≤ 2)
+  | "cross" => lineups g.players (if s.allLineups then 1 else n) deal
+  | _ => (lineups g.players 1 deal).filter (distinct · == 2)
+
+/-- The line-ups of bidders (`cross`). -/
+def Group.bidLineups (g : Group) (deal : Nat) : Array Lineup :=
+  lineups g.bidders (if g.bidders.size ≤ 4 then 1 else g.bidders.size) deal
+
+/-! ## The queue -/
+
+/-- A deal to play, for these participants. -/
+structure Item where
+  group : Group
+  deal : Nat
+  /-- 0: the first deals of new engines, 1: catching up, 2: new deals. -/
+  step : Nat
+  /-- Order within the step. -/
+  rank : Nat
+deriving Inhabited
+
+def Item.key (i : Item) : String := s!"{i.group.league}|{i.group.stratum}|{i.deal}"
+
+/-- Is there an engine that is not done with the deal? -/
+def Group.missing (g : Group) (d : DealGames) : Bool :=
+  g.players.any (!d.players.contains ·) || g.bidders.any (!d.bidders.contains ·)
+
+/-- Days since 0000-03-01 of a date `YYYY-MM-DD...`. -/
+def dayOf (date : String) : Option Nat := do
+  let [y, m, d] := (((date.take 10).toString.splitOn "-").filterMap (·.toNat?)) | none
+  let (y, m) := if m ≤ 2 then (y - 1, m + 9) else (y, m - 3)
+  some (365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1)
+
+/-- The engines that have to wait: another version of the submission caught up (played beyond the
+first deals) less than `restDays` before `today`. -/
+def resting (s : Settings) (files : Array File) (ms : Array Member) (today : String) : Array String :=
+  let recent := files.filter fun f => match dayOf f.header.date, dayOf today with
+    | some a, some b => a + s.restDays > b
+    | _, _ => false
+  let beyond := recent.flatMap fun f => f.deals.flatMap fun d =>
+    if d.deal < s.first * weight d.league then #[] else d.players ++ d.bidders
+  let caughtUp : Std.HashSet String := Std.HashSet.ofArray beyond
+  let known : Array Engine := recent.flatMap (·.header.engines)
+  -- a version that played beyond the first deals before is not new
+  let old : Std.HashSet String := Std.HashSet.ofArray <| files.flatMap fun f => f.deals.flatMap fun d =>
+    if d.deal < s.first * weight d.league then #[] else d.players ++ d.bidders
+  (ms.filter fun m => m.hello.isSome && !old.contains m.id &&
+    known.any fun e => e.name == m.engine.name && e.version != m.engine.version && caughtUp.contains e.id).map (·.id)
+
+/-- Everything there is to play, in order. -/
+def items (s : Settings) (ms : Array Member) (idx : Index) (rest : Array String := #[]) : Array Item := Id.run do
+  let mut out := #[]
+  for g in groups s ms do
+    let w := weight g.league
+    let awake : Group := { g with players := g.players.filter (!rest.contains ·)
+                                  bidders := g.bidders.filter (!rest.contains ·) }
+    let mut news := 0
+    let mut deal := 0
+    -- past the last deal of the store there are only new ones
+    let stored := idx.fold (init := 0) fun n _ d =>
+      if d.league == g.league && d.stratum == g.stratum then max n (d.deal + 1) else n
+    while deal < stored || news < s.growth * w do
+      let key := s!"{g.league}|{g.stratum}|{deal}"
+      match idx[key]? with
+      | some d =>
+        if deal < s.first * w then
+          if g.missing d then out := out.push { group := g, deal, step := 0, rank := deal / w }
+        else if deal < s.catchUp * w && awake.missing d then
+          out := out.push { group := awake, deal, step := 1, rank := deal / w }
+      | none =>
+        if news < s.growth * w then
+          out := out.push { group := g, deal, step := 2, rank := news / w }
+          news := news + 1
+      deal := deal + 1
+  -- a stable order: step, rank, then as listed
+  return (out.zipIdx.qsort fun (a, i) (b, j) =>
+    a.step < b.step || (a.step == b.step && (a.rank < b.rank || (a.rank == b.rank && i < j)))).map (·.1)
+
+/-- The items of shard `k` of `n`: from the item alone, so that shards agree even if a submission
+failed to start in one of them. -/
+def shard (all : Array Item) (k n : Nat) : Array Item :=
+  all.filter fun i => (fnv i.key).toNat % max 1 n == k
+
+/-! ## Playing -/
+
+/-- Makes the agent of a seat in a league: engine, does it bid, does it play, seed. -/
+abbrev Factory := String → Bool → Bool → Nat → IO Agent
+
+def seatsOf (mk : Factory) (l : Lineup) (bids plays : Bool) (seed : Nat) : IO (Vector Agent 3) :=
+  return #v[← mk l[0]! bids plays (seed * 7), ← mk l[1]! bids plays (seed * 7 + 1),
+    ← mk l[2]! bids plays (seed * 7 + 2)]
+
+/-- Can the contract be played at all (`playAuctioned`)? -/
+def playable (a : Auctioned) : Bool := !(a.contract.kind == .null && a.contract.baseValue < a.bid)
+
+/-- Play what is missing on a deal; `old` is what the store has. -/
+def Item.play (s : Settings) (i : Item) (old : Option DealGames) (mk : Factory) : IO DealGames := do
+  let g := i.group
+  let seed := dealSeed s.seed g.league g.stratum i.deal
+  let deal := Tournament.dealOf s.seed g.league g.stratum i.deal
+  let doneP := (old.map (·.players)).getD #[]
+  let doneB := (old.map (·.bidders)).getD #[]
+  let hasNew (l : Lineup) (done : Array String) : Bool := l.any (!done.contains ·)
+  let mut out : DealGames := { league := g.league, stratum := g.stratum, deal := i.deal
+                               players := g.players, bidders := g.bidders }
+  match g.league with
+  | "play" =>
+    let some p := g.pattern | throw (IO.userError s!"no pattern in {i.key}")
+    let setup := setupFor p deal
+    for l in g.playLineups s i.deal do
+      if !hasNew l doneP then continue
+      let r ← playSetup (← seatsOf mk l false true seed) setup
+      out := { out with games := out.games.push { players := l, cards := ← IO.ofExcept (cardsOf (ofSetup setup) r) } }
+  | "full" =>
+    for l in g.playLineups s i.deal do
+      if !hasNew l doneP then continue
+      let agents ← seatsOf mk l true true seed
+      let (a, b, _) ← recordBidding agents deal
+      let cards ← match a with
+        | some a => do IO.ofExcept (cardsOf a (← playAuctioned agents deal a))
+        | none => pure ""
+      let k := (out.biddings.findIdx? (· == b)).getD out.biddings.size
+      if k == out.biddings.size then out := { out with biddings := out.biddings.push b }
+      out := { out with games := out.games.push { bidding := k, players := l, cards } }
+  | _ =>
+    -- the auctions a new bidder is part of
+    for l in g.bidLineups i.deal do
+      if !hasNew l doneB then continue
+      let agents ← seatsOf mk l true false seed
+      let (_, b, _) ← recordBidding agents deal
+      for k in [0:3] do agents[seatOf k].stop
+      let k := (out.biddings.findIdx? (· == b)).getD out.biddings.size
+      if k == out.biddings.size then out := { out with biddings := out.biddings.push b }
+      out := { out with auctions := out.auctions.push (l, k) }
+    -- auctions of the store that bidders still taking part came to: new players play them, too
+    if let some old := old then
+      if g.players.any (!doneP.contains ·) then for (l, k) in old.auctions do
+        if l.all g.bidders.contains && !out.biddings.contains old.biddings[k]! then
+          out := { out with biddings := out.biddings.push old.biddings[k]! }
+    for (b, k) in out.biddings.zipIdx do
+      let (some a, events) ← replayBidding deal b | continue
+      if !playable a then continue
+      let known := old.any (·.biddings.contains b)
+      for l in g.playLineups s i.deal do
+        if known && !hasNew l doneP then continue
+        let agents ← seatsOf mk l false true seed
+        for k in [0:3] do
+          agents[seatOf k].newDeal (seatOf k) deal.hands[seatOf k]
+          for e in events do agents[seatOf k].observe e
+        let r ← playAuctioned agents deal a
+        out := { out with games := out.games.push { bidding := k, players := l, cards := ← IO.ofExcept (cardsOf a r) } }
+  return out
+
+/--
+Play the items in order, `parallel` at a time, and start none after `deadline` (milliseconds of
+the monotonic clock). An item that was started is finished, so slow deals are as likely in the
+results as fast ones.
+-/
+def run (s : Settings) (todo : Array Item) (idx : Index) (mk : String → Factory) (parallel : Nat)
+    (deadline : Option Nat := none) (progress : Nat → IO Unit := fun _ => pure ()) : IO (Array DealGames) := do
+  let done ← IO.mkRef 0
+  let res ← Tournament.pool todo parallel fun i => do
+    if let some t := deadline then
+      if (← IO.monoMsNow) ≥ t then return none
+    let d ← i.play s idx[i.key]? (mk i.group.league)
+    progress (← done.modifyGet fun n => (n + 1, n + 1))
+    return some d
+  return res.filterMap id
+
+end Skat.League.Queue
