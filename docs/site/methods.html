@@ -54,7 +54,7 @@ is used instead.</li>
 added up: medians and 95th percentiles are exact to that precision.</p>
 
 <h2 id="tournaments">Which games are played</h2>
-<p>The leaderboard keeps every game it played and only adds to them, every week and when an engine changes.
+<p>The leaderboard keeps every game it played and only adds to them, every night and when an engine changes. No game is played twice.
 Deal <i>i</i> of a league and game type is the same for everyone. In the play league every
 assignment of the participants to the three seats is played, copies included (from 8 participants on, a balanced
 part of them), in the full league every pair in all six seatings.</p>
@@ -63,6 +63,10 @@ part of them), in the full league every pair in all six seatings.</p>
 first 50 deals of every game type of the play league and 100 of the other leagues. Then it catches up with the others,
 up to 500 and 1000 deals. It plays on the same deals as the others did, and only the games it is part of. Only then
 everyone gets new deals, until the time of the run is up.</li>
+<li><strong>Enough is enough.</strong> A league or game type gets no more new deals once the 95% interval of every
+pair is within ±1 point per seat-game, the margin of <a href="#ranking">equal</a> strength, or within a tenth of
+the difference if that is more; and at most 5000 deals of a game type of the play league and 10,000 of the other
+leagues. Then nothing is played until an engine changes.</li>
 <li><strong>Versions.</strong> Results belong to the pinned commit. The games of an older version no longer
 count. A submission can catch up with a new version once in 28 days; until then the new version has
 the first deals only, so that frequent updates do not take the time of the others.</li>
@@ -137,7 +141,12 @@ skat and declare; then the players, who have seen the auction, play the cards. M
 of bidders come to exactly the same auction, contract and discard: they share the games
 played after it. The players take the seats in a balanced way (a Latin square): every player is equally often in
 every seat, and every two meet equally often.</p>
-<p>The <em>lead</em> of a seat is its Seeger-Fabian points minus the mean of the other two. The model is
+<p><strong>Ranking.</strong> The bidders, and the players, are ranked by <a href="#ranking">Copeland score
+and Nash average</a>, as in the other leagues. Two bidders are compared by their points in the games in which
+both bid, with the same players for the cards of every seat; two players by their points in the games
+in which both play, after the same auctions. Every line-up is played in all its orders, so the cards cancel out
+as in a duplicate match, and all engines take the third seat in turn.</p>
+<p><strong>Rating.</strong> The <em>lead</em> of a seat is its Seeger-Fabian points minus the mean of the other two. The model is
 <i>lead</i> = <i>v</i>(own bidder, own player) − the mean of <i>v</i> for the other two seats + an effect of
 the deal and seat + noise, fitted by least squares with the house agent in both roles at 0. From
 the values <i>v</i> of all combinations follow</p>

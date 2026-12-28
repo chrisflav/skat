@@ -122,12 +122,15 @@ only plays what is missing (`Skat/League/Queue.lean`):
   line-ups of bidders that come to the same auction share the games played after it, and the players
   take the seats in a Latin square. `Skat/League/Cross.lean` fits, in points per seat-game, how
   well an engine **bids**, how well it **plays**, and the **interaction**: what a bidder and a player
-  gain together beyond both strengths.
+  gain together beyond both strengths. The bidders and the players are **ranked** by Copeland score and Nash
+  average like the participants of the other leagues, from direct duels in the same games.
 - **full**: whole deals, every pair in all six seatings, the same process bidding and playing.
 
 New engines and new versions come first: they get the first deals of every league, then catch up
 on the deals of the others, playing only the line-ups they are part of, and only then everyone gets
-new deals. A submission catches up with a new version at most every 28 days; until then the
+new deals. A league or game type gets no more of them once the 95% interval of every pair is within ±1 point per
+seat-game, the margin of equal strength (or 10% of the difference, if that is more), and at most 5000 per game type of the play league and
+10,000 of the other two: then there is nothing left to do until an engine changes. No game is ever played twice. A submission catches up with a new version at most every 28 days; until then the
 version has the first deals only. While an engine has less than half of the deals of the others it
 is marked as provisional.
 
@@ -355,13 +358,14 @@ deal, pair and game type; the workflow keeps the shards as artifacts for 90 days
   `lake test` and in `tests/play/test.sh`), conformance and a smoke run of the examples, a check that a tournament in three shards
   merges to the same results as in one piece, and a job with real
   Docker that runs the examples, `tests/sandbox-probe` and `tests/memory-hog` in the sandbox.
-- **`leaderboard.yml`** (weekly, every push to `master` that changes more than documentation,
+- **`leaderboard.yml`** (nightly, every push to `master` that changes more than documentation,
   which includes the registry, and by hand): the `plan` job, which runs no submission code,
   fetches the games from the site and asks the queue whether there is something to play. A push only
-  plays what is missing (nothing, if no engine changed); the weekly run also plays new deals. Then one `league` job
-  per shard (a matrix of at most 10, below the 20 jobs GitHub runs at once, so that CI is not held up)
+  plays what is missing (nothing, if no engine changed); the nightly run also plays new deals, until the intervals
+  are narrow enough. Then one `league` job
+  per shard (a matrix of at most 16, below the 20 jobs GitHub runs at once, so that CI is not held up)
   runs the registry entries in the sandbox (`contents: read`, no secrets), starts no deal after
-  200 minutes and uploads its games. If a shard fails, its deals stay in the queue. The `site`
+  280 minutes and uploads its games (`fill` also writes them every 5 minutes, so a shard that is stopped keeps them). If a shard fails, its deals stay in the queue. The `site`
   job, which runs no submission code, adds the games to the store, rates all of it, adds the results to
   the history and builds the site; the `deploy` job, the only one with `pages: write` and `id-token: write`,
   publishes it with `actions/deploy-pages`. The games and the history of results live on the
