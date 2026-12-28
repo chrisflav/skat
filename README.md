@@ -83,7 +83,8 @@ It declares in its handshake
 | --- | --- | --- |
 | open | `solve` | double-dummy positions: correctness against the reference solver `Skat.Solver`, time per position |
 | play | `play` | card play in games whose declarer and contract the harness sets, against house agents |
-| bidding | `bidding` | auction, skat and declaration; the house agent plays the cards |
+| cross | `bidding` or `play` | bidding × card play (leaderboard only): every bidder with every card player |
+| bidding | `bidding` | auction, skat and declaration; the house agent plays the cards (`skat-league run` only, the leaderboard has `cross` instead) |
 | full | `bidding`, `play` | whole deals against house agents |
 
 The match leagues are duplicate matches on the same deals (`Skat.Arena`): the submission in each
@@ -110,6 +111,32 @@ and `i` only, so a tournament is reproducible and can be split into shards that 
 afterwards with the same results. The number of deals follows from the spread of the results
 and the gaps between the ratings of the previous tournament (`skat-league plan`). The methods
 page of the website explains the statistics.
+
+**The leaderboard** (`skat-league queue`, `fill` and `rate`) keeps every game it ever played and
+only plays what is missing (`Skat/League/Queue.lean`):
+
+- **play**: every assignment of the participants to the three seats (from 8 participants on a balanced
+  part of them). The pair matches of a tournament are among them; the others show how an engine
+  defends next to a different partner.
+- **cross**: every seat has a bidder and a card player, which may be different engines. All
+  line-ups of bidders that come to the same auction share the games played after it, and the players
+  take the seats in a Latin square. `Skat/League/Cross.lean` fits, in points per seat-game, how
+  well an engine **bids**, how well it **plays**, and the **interaction**: what a bidder and a player
+  gain together beyond both strengths.
+- **full**: whole deals, every pair in all six seatings, the same process bidding and playing.
+
+New engines and new versions come first: they get the first deals of every league, then catch up
+on the deals of the others, playing only the line-ups they are part of, and only then everyone gets
+new deals. A submission catches up with a new version at most every 28 days; until then the
+version has the first deals only. While an engine has less than half of the deals of the others it
+is marked as provisional.
+
+**The store of games** (`Skat/League/Store.lean`) is a directory of text files, one per shard of a
+run. A game is its cards, each written as its position among the legal ones: about 10 bytes per game after
+gzip, from which `rate` plays it again. So the store has everything for later evaluations, and the
+website offers it for download (`data/games.json` lists the files in `data/games/`). It
+depends on the engines' versions and on `harnessVersion`, which must be raised when a change of the rules, the
+deals or the house agent changes games (`lake test` notices it); the leaderboard then starts anew.
 
 **Cross-play** (`skat-league crossplay`, `Skat/League/CrossPlay.lean`, a prototype) asks what
 the pair matches cannot: in them a participant always defends next to a copy of itself, so
@@ -297,6 +324,17 @@ A tournament runs the same way, in one piece or in shards:
 .lake/build/bin/skat-league merge --shards shards --json results.json --markdown results.md
 ```
 
+The leaderboard itself works on a store of games:
+
+```sh
+.lake/build/bin/skat-league queue --store games                              # what is missing
+.lake/build/bin/skat-league fill --store games --minutes 60 --parallel 8 --json games/today.jsonl
+.lake/build/bin/skat-league rate --store games --json runs/today.json --markdown results.md
+```
+
+`fill` writes a new file of games and changes none; `--shard K/N` splits the queue over machines,
+`--growth 0` plays only what is missing, and `--leagues` picks from open, play, cross and full.
+
 `--deals N` (or `--deals-play N`, ...) fixes the deals per pair and game type instead of a plan,
 `--chunk` the deals per job and `--boot` the bootstrap replicates; the results are those of
 `run` (every submission against the house agent) plus `tournament` with the ratings, and the
@@ -310,33 +348,33 @@ deal, pair and game type; the workflow keeps the shards as artifacts for 90 days
 
 - **`ci.yml`** (every push and pull request, `contents: read`): build, tests (including the site
   generator on `tests/site/runs` and `tests/site/tournaments`, the ratings and the merging of
-  tournament shards, the fetch of the published history, the download of assets
+  tournament shards, the store of games and its queue (also with real processes, `tests/store/test.sh`),
+  the fetch of the published history and games, the download of assets
   against a local HTTPS stand-in for GitHub (`tests/assets/test.sh`), the pull request comment (`tests/pr-comment`) and the container path of the harness against the mock
   `tests/mock-docker/docker`, and sessions of `skat-league play` with a scripted browser, in
   `lake test` and in `tests/play/test.sh`), conformance and a smoke run of the examples, a check that a tournament in three shards
   merges to the same results as in one piece, and a job with real
   Docker that runs the examples, `tests/sandbox-probe` and `tests/memory-hog` in the sandbox.
 - **`leaderboard.yml`** (weekly, every push to `master` that changes more than documentation,
-  which includes the registry, and by hand) runs the tournament: the `plan` job, which runs no
-  submission code, fetches the last tournament from the site and plans the deals and shards
-  (`skat-league plan`); one `league` job per shard (a matrix, at most 345 minutes each, below
-  the 6 hours of GitHub Actions) runs every registry entry in the sandbox (`contents: read`, no
-  secrets) and uploads the raw results of its jobs; the `site` job, which runs no submission
-  code, merges the shards (`skat-league merge` fails if a job is missing), adds the results to
-  the history and builds the site
-  (`scripts/fetch_published_runs.sh`, tested by `tests/fetch-runs/test.sh`: a new history starts
-  only when dispatched with `fresh-history`, or if the site answers 404 for `data/runs.json` and
-  no Leaderboard run has succeeded before; every request carries the run id as a query, so the
-  CDN of GitHub Pages, which caches for 10 minutes, cannot serve an old copy; a history without
-  the last successful run, any other error and a site with fewer runs are not deployed); the
-  `deploy` job, the only one with `pages: write` and `id-token: write`, publishes it with
-  `actions/deploy-pages`. The history of results lives on the published site itself
-  (`data/runs.json`, `data/runs/*.json`, fetched before every build): CI never needs a token
-  that can write to the repository, and every run's JSON stays downloadable. Each run's results
-  (and the raw results of every shard, and the plan) are also kept as workflow artifacts for 90
-  days. Runs never overlap: a run waits for the one in progress. While
-  one waits, a newer push replaces it (GitHub keeps at most one pending run per concurrency group),
-  so that commit is never run on its own; the next run includes its changes anyway.
+  which includes the registry, and by hand): the `plan` job, which runs no submission code,
+  fetches the games from the site and asks the queue whether there is something to play. A push only
+  plays what is missing (nothing, if no engine changed); the weekly run also plays new deals. Then one `league` job
+  per shard (a matrix of at most 10, below the 20 jobs GitHub runs at once, so that CI is not held up)
+  runs the registry entries in the sandbox (`contents: read`, no secrets), starts no deal after
+  200 minutes and uploads its games. If a shard fails, its deals stay in the queue. The `site`
+  job, which runs no submission code, adds the games to the store, rates all of it, adds the results to
+  the history and builds the site; the `deploy` job, the only one with `pages: write` and `id-token: write`,
+  publishes it with `actions/deploy-pages`. The games and the history of results live on the
+  published site itself (`data/games.json`, `data/games/*`, `data/runs.json`, `data/runs/*`): CI never
+  needs a token that can write to the repository. Neither is dropped by accident:
+  `scripts/fetch_published_runs.sh` (tested by `tests/fetch-runs/test.sh`) starts a new history only
+  when dispatched with `fresh-history`, or if the site answers 404 for `data/runs.json` and no
+  Leaderboard run has succeeded before, and `scripts/fetch_games.sh` (`tests/fetch-games/test.sh`) fails if the site has fewer files of games than
+  the latest results were made from. Every request carries the run id as a query, so the CDN of
+  GitHub Pages, which caches for 10 minutes, cannot serve an old copy. Each run's results and games
+  are also kept as workflow artifacts for 90 days. Runs never overlap: a run waits for the one in
+  progress. While one waits, a newer push replaces it (GitHub keeps at most one pending run per
+  concurrency group); the next run includes its changes anyway.
 - **`submission-pr.yml`** (pull requests that change `submissions.toml`): finds the added and
   bumped entries (`skat-league changed --base`), runs the conformance suite and short leagues for
   them in the sandbox (downloading their assets in the same job, which holds no token) and
