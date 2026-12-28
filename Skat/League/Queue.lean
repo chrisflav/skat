@@ -56,7 +56,8 @@ structure Settings where
   first : Nat := 50
   /-- Deals up to which a new engine catches up with the others (`cross` and `full`: twice). -/
   catchUp : Nat := 500
-  /-- New deals (`cross` and `full`: twice); 0: only what is missing. -/
+  /-- New deals (`cross` and `full`: twice); 0: only what is missing, which in a league without any
+  games is its first deals. -/
   growth : Nat := 5000
   restDays : Nat := 28
   /-- Every line-up of players in `cross` instead of a Latin square. -/
@@ -179,7 +180,8 @@ def items (s : Settings) (ms : Array Member) (idx : Index) (rest : Array String 
     -- past the last deal of the store there are only new ones
     let stored := idx.fold (init := 0) fun n _ d =>
       if d.league == g.league && d.stratum == g.stratum then max n (d.deal + 1) else n
-    while deal < stored || news < s.growth * w do
+    let growth := if stored == 0 then max s.growth s.first else s.growth
+    while deal < stored || news < growth * w do
       let key := s!"{g.league}|{g.stratum}|{deal}"
       match idx[key]? with
       | some d =>
@@ -188,7 +190,7 @@ def items (s : Settings) (ms : Array Member) (idx : Index) (rest : Array String 
         else if deal < s.catchUp * w && awake.missing d then
           out := out.push { group := awake, deal, step := 1, rank := deal / w }
       | none =>
-        if news < s.growth * w then
+        if news < growth * w then
           out := out.push { group := g, deal, step := 2, rank := news / w }
           news := news + 1
       deal := deal + 1
