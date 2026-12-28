@@ -3,7 +3,8 @@ name: Leaderboard
 # The leaderboard keeps every game it played (Skat/League/Store.lean) on its
 # website and plays what is missing: first the line-ups of new engines and
 # versions, then new deals for everyone (Skat/League/Queue.lean). A push only
-# plays what is missing, the weekly run also new deals. The website with the
+# plays what is missing, the nightly run also new deals, and no game is played
+# twice. The website with the
 # ratings of all games is published on GitHub Pages (Settings -> Pages ->
 # Source: GitHub Actions).
 #
@@ -19,9 +20,10 @@ name: Leaderboard
 # - deploy: the only job with pages: write and id-token: write.
 
 on:
-  # weekly
+  # nightly; there is nothing to do once the 95% intervals of all pairs are
+  # narrow enough (Skat/League/Rate.lean, `settled`), until an engine changes
   schedule:
-    - cron: '17 3 * * 1'
+    - cron: '17 1 * * *'
   # changes of the registry, the harness or the house agent
   push:
     branches: [master]
@@ -49,10 +51,12 @@ concurrency:
 env:
   # deals played at the same time in a shard (a runner has 4 CPUs)
   PARALLEL: 4
-  # shards of a run and the time after which they start no more deals
-  SHARDS: 10
-  MINUTES: 200
-  # new deals of a weekly run; the time is up long before that many
+  # Shards of a run and the time after which they start no more deals. GitHub
+  # runs 20 jobs of an account at a time; four are left for CI. A job may take
+  # 6 hours, with the builds before and the last deals after MINUTES.
+  SHARDS: 16
+  MINUTES: 280
+  # new deals of a nightly run; the time is up long before that many
   GROWTH: 5000
   STARTED_BY: ${{ github.event_name }}
 
@@ -64,6 +68,8 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       shards: ${{ steps.plan.outputs.shards }}
       growth: ${{ steps.plan.outputs.growth }}
+      publish: ${{ steps.plan.outputs.publish }}
+      settled: ${{ steps.plan.outputs.settled }}
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -85,11 +91,25 @@ jobs:
 
       - name: What is there to play
         id: plan
+        env:
+          BUST: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           growth=$GROWTH
           if [ "$STARTED_BY" = push ]; then growth=0; fi
           .lake/build/bin/skat-league queue --store games --growth "$growth" --max-shards "$SHARDS" --json plan.json
+          # A night with nothing to play and the results of this commit on the
+          # site changes nothing: no new entry in the history. In every other
+          # case the site is published, so that the last successful run is
+          # always in the history (scripts/fetch_published_runs.sh checks it).
+          publish=true
+          if [ "$STARTED_BY" = schedule ] && [ "$(jq .shards plan.json)" = 0 ]; then
+            site="https://$GITHUB_REPOSITORY_OWNER.github.io/${GITHUB_REPOSITORY#*/}"
+            last=$(curl -fsSL -H 'Cache-Control: no-cache' "$site/data/runs.json?run=$BUST" | jq -r '.[-1]')
+            case "$last" in *-"${GITHUB_SHA::7}".json) publish=false ;; esac
+          fi
           {
+            echo "publish=$publish"
+            echo "settled=$(jq -r '.settled | join(",")' plan.json)"
             echo "matrix=$(jq -c .matrix plan.json)"
             echo "shards=$(jq .shards plan.json)"
             echo "growth=$growth"
@@ -103,20 +123,20 @@ jobs:
 
       # every shard and the site work with the same games
       - name: Pack the games
-        run: tar -cf games.tar games
+        run: tar -czf games.tar.gz games
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: games
-          path: games.tar
-          retention-days: 7
+          path: games.tar.gz
+          retention-days: 1
 
   league:
     needs: plan
     if: needs.plan.outputs.shards != '0'
     runs-on: ubuntu-latest
-    # below the 6 hours a job may take; a shard needs MINUTES and its last deals
-    timeout-minutes: 345
+    # below the 6 hours a job may take
+    timeout-minutes: 355
     strategy:
       # what a failed shard would have played stays in the queue
       fail-fast: false
@@ -140,16 +160,19 @@ jobs:
 
       # Every shard builds and starts every submission (what they can play is
       # known from their handshakes) and plays its part of the queue.
+      # If the last deals take too long, the games so far are still uploaded.
       - name: Run the shard in the sandbox
+        timeout-minutes: 335
         env:
           SHARD: ${{ matrix.shard }}
           NUM_SHARDS: ${{ needs.plan.outputs.shards }}
           DEALS: ${{ needs.plan.outputs.growth }}
+          SETTLED: ${{ needs.plan.outputs.settled }}
         run: |
-          tar -xf "$RUNNER_TEMP/games/games.tar"
+          tar -xf "$RUNNER_TEMP/games/games.tar.gz"
           mkdir -p shards
           .lake/build/bin/skat-league fill --sandbox docker --quiet --commit "$GITHUB_SHA" \
-            --store games --growth "$DEALS" --parallel "$PARALLEL" --minutes "$MINUTES" \
+            --store games --growth "$DEALS" --settled "$SETTLED" --parallel "$PARALLEL" --minutes "$MINUTES" \
             --shard "$SHARD/$NUM_SHARDS" --json "shards/shard-$SHARD.jsonl"
 
       - name: Remove the containers
@@ -159,15 +182,16 @@ jobs:
           if [ -n "$left" ]; then docker rm -f -v $left; fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
           name: shard-${{ matrix.shard }}
-          path: shards/
+          path: shards/*.jsonl
           retention-days: 90
 
   site:
     needs: [plan, league]
     # also if there was nothing to play or a shard failed: the others count
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -201,7 +225,7 @@ jobs:
       - name: Add the games and rate them
         run: |
           run="$(date -u +%Y-%m-%dT%H-%M-%SZ)-${GITHUB_SHA::7}"
-          tar -xf "$RUNNER_TEMP/games/games.tar"
+          tar -xf "$RUNNER_TEMP/games/games.tar.gz"
           if [ -d "$RUNNER_TEMP/shards" ]; then
             for f in "$RUNNER_TEMP"/shards/shard-*.jsonl; do
               if [ -e "$f" ]; then cp "$f" "games/$run-$(basename "$f")"; fi
@@ -249,12 +273,27 @@ jobs:
 
       # A site with fewer runs than the published one would lose history.
       - name: The history does not shrink
+        env:
+          FRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.fresh-history }}
         run: |
           old=$(cat "$RUNNER_TEMP/old-count")
           new=$(jq length "$RUNNER_TEMP/site/data/runs.json")
           echo "runs: $old published, $new now"
           if [ "$new" -lt "$old" ]; then
             echo "the new site has fewer runs than the published one: not deploying"
+            exit 1
+          fi
+          # the same for the games: the published results say how many files they
+          # used (the plan may have got an older copy of the list from the CDN)
+          files=$(jq length "$RUNNER_TEMP/site/data/games.json")
+          before=0
+          if [ "$FRESH" != true ] && [ "$old" -gt 0 ]; then
+            latest=$(jq -r --argjson n "$old" '.[$n - 1]' "$RUNNER_TEMP/site/data/runs.json")
+            before=$(jq '.store.files // 0' "$RUNNER_TEMP/runs/$latest")
+          fi
+          echo "files of games: $before published, $files now"
+          if [ "$files" -lt "$before" ]; then
+            echo "the new site has fewer games than the published one: not deploying"
             exit 1
           fi
 
@@ -264,6 +303,8 @@ jobs:
 
   deploy:
     needs: site
+    # without a condition, a skipped or failed shard would skip this job, too
+    if: ${{ !cancelled() && needs.site.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       pages: write
