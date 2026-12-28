@@ -67,6 +67,19 @@ jobs:
             --path examples/house --path examples/random-python --markdown crossplay.md
           cat crossplay.md >> "$GITHUB_STEP_SUMMARY"
 
+      # The store of games: two shards fill it, a third run adds an engine that
+      # joins later, and a last one finds nothing to do.
+      - name: Playing what is missing
+        run: tests/store/test.sh
+
+      # examples/house is the house agent over the protocol, and not on the
+      # leaderboard, because it plays the same: every difference must be 0.
+      - name: The house agent over the protocol
+        run: |
+          .lake/build/bin/skat-league run --no-build --quiet --leagues full --deals 3 --parallel 4 \
+            --path examples/house --json house.json > /dev/null
+          jq -e '.submissions[0].leagues.full.diff | .mean == 0 and .stderr == 0' house.json
+
       # skat-league play: a scripted browser plays sessions against submissions
       # through the HTTP transport (the tests of `lake test` cover the rest);
       # the page's script at least parses.
@@ -86,7 +99,9 @@ jobs:
       # The Leaderboard workflow's fetch of the published history, against a
       # local web server.
       - name: Fetching the published history
-        run: tests/fetch-runs/test.sh
+        run: |
+          tests/fetch-runs/test.sh
+          tests/fetch-games/test.sh
 
       # Assets: release downloads with the real curl against a local HTTPS
       # server standing in for GitHub (redirects, caps, hashes, the cache), and

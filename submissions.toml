@@ -16,10 +16,6 @@ name = "reference-solver"
 path = "examples/reference-solver"
 
 [[submission]]
-name = "house"
-path = "examples/house"
-
-[[submission]]
 name = "random-python"
 path = "examples/random-python"
 
