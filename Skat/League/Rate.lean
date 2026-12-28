@@ -108,22 +108,66 @@ def ratedFields (r : Rating.Rated) : List (String × Json) :=
   [("rating", Lean.toJson (round2 r.rating)), ("stderr", Lean.toJson (round2 r.stderr)),
    ("ci_low", Lean.toJson (round2 r.lo)), ("ci_high", Lean.toJson (round2 r.hi))]
 
-/-- The `cross` league; `name` of an engine id, `rows` of every deal, `deals` by engine id. -/
-def crossJson (g : Group) (name : String → String) (rows : Array (Array Cross.Row)) (dealsOf : String → Nat)
+/-- The `cross` league; `name` of an engine id, `sums` of every deal with `games` rows, `deals` by engine id. The bidders and
+the players each have the shape of a league: ranking, ratings, pairs. -/
+def crossJson (g : Group) (name : String → String) (sums : Array Cross.DealSum) (games : Nat) (dealsOf : String → Nat)
     (boot seed : Nat) : Json :=
   let named (ids : Array String) := Lean.toJson (ids.map name)
-  let head := [("bidders", named g.bidders), ("players", named g.players), ("deals", Lean.toJson rows.size),
-    ("games", Lean.toJson (rows.foldl (fun n r => n + r.size) 0))]
-  match Cross.rate g.bidders.size g.players.size rows boot seed with
+  let head := [("bidders", named g.bidders), ("players", named g.players), ("deals", Lean.toJson sums.size),
+    ("games", Lean.toJson games), ("equal_margin", Lean.toJson Ranking.equalMargin)]
+  match Cross.rate g.bidders.size g.players.size sums boot seed with
   | none => Json.mkObj (head ++ [("error", Json.str "too few games to tell the engines apart")])
   | some r =>
-    let list (ids : Array String) (xs : Array Rating.Rated) : Json := Json.arr ((ids.zip xs).map fun (id, x) =>
-      Json.mkObj ([("name", Json.str (name id)), ("deals", Lean.toJson (dealsOf id))] ++ ratedFields x))
+    let part (ids : Array String) (xs : Array Rating.Rated) (r : Ranking.Ranking) : Json :=
+      let nameAt (k : Nat) : Json := Json.str ((ids[k]?.map name).getD "")
+      Json.mkObj [("equal_margin", Lean.toJson Ranking.equalMargin),
+        ("ranking", Tournament.rankingJson (ids.map fun id => { name := name id, hello := none }) r),
+        ("ratings", Json.arr ((ids.zip xs).map fun (id, x) =>
+          Json.mkObj ([("name", Json.str (name id)), ("deals", Lean.toJson (dealsOf id))] ++ ratedFields x))),
+        ("pairs", Json.arr (r.leads.map fun l => Json.mkObj [("a", nameAt l.i), ("b", nameAt l.j),
+          ("mean", Lean.toJson (round2 l.diff.rating)), ("stderr", Lean.toJson (round2 l.diff.stderr)),
+          ("ci_low", Lean.toJson (round2 l.diff.lo)), ("ci_high", Lean.toJson (round2 l.diff.hi)),
+          ("outcome", Json.str l.outcome.name)]))]
     let grid (xs : Array (Array Rating.Rated)) : Json := Json.arr ((g.bidders.zip xs).flatMap fun (b, row) =>
       (g.players.zip row).map fun (p, x) =>
         Json.mkObj ([("bidder", Json.str (name b)), ("player", Json.str (name p))] ++ ratedFields x))
-    Json.mkObj (head ++ [("bidding", list g.bidders r.bidding), ("play", list g.players r.play),
+    Json.mkObj (head ++ [("bidding", part g.bidders r.bidding r.bidRanking), ("play", part g.players r.play r.playRanking),
       ("interaction", grid r.interaction), ("values", grid r.values)])
+
+/-! ## Enough deals -/
+
+/-- Half the 95% interval of a mean that is precise enough: `precision` points per seat-game (by default the
+margin of equal strength, `Ranking.equalMargin`), or a tenth of the difference if that is more. The rule looks
+at the width only, not at whether the interval contains 0, which would favour chance results. -/
+def precise (precision mean halfWidth : Float) : Bool := halfWidth ≤ max precision (0.1 * mean.abs)
+
+/-- The differences of every pair of a group on a deal: the duplicate match, in `cross` the duels. -/
+def diffsOf (s : Queue.Settings) (g : Group) (d : DealGames) (rs : Array Result) : IO (Array Float) := do
+  if g.league == "cross" then
+    let rows ← rowsOf s g d rs
+    return Cross.duels g.bidders.size (·.bidders) rows ++ Cross.duels g.players.size (·.players) rows
+  return (Array.range g.players.size).flatMap fun i => (Array.range i).map fun j =>
+    ((matchOf d.deal rs g.players[i]! g.players[j]!).map (·.diff)).getD Rating.notPlayed
+
+/-- The leagues and game types whose results are precise, for every pair that has `catchUp` deals; an engine
+with less catches up on the old deals first. -/
+def settled (s : Queue.Settings) (ms : Array Member) (idx : Index) (precision : Float) : IO (Array String) := do
+  let ids : Std.HashSet String := Std.HashSet.ofArray (ms.map (·.id))
+  let mut out := #[]
+  for g in groups s ms do
+    let mine := idx.fold (init := #[]) fun xs _ d => if d.league == g.league && d.stratum == g.stratum then xs.push d else xs
+    -- number, sum and sum of squares per pair
+    let mut sums : Array (Float × Float × Float) := #[]
+    for d in mine do
+      let xs ← diffsOf s g d (← resultsOf s d ids)
+      if sums.isEmpty then sums := xs.map fun _ => (0.0, 0.0, 0.0)
+      sums := sums.zipWith (fun (n, a, b) x => if x.isNaN then (n, a, b) else (n + 1.0, a + x, b + x * x)) xs
+    let enough := sums.filter fun (n, _, _) => n ≥ (max 2 (s.catchUp * weight g.league)).toFloat
+    if !enough.isEmpty && enough.all fun (n, a, b) =>
+        let mean := a / n
+        precise precision mean (1.96 * Float.sqrt (max 0.0 (b / n - mean * mean) / (n - 1.0))) then
+      out := out.push g.key
+  return out
 
 /-! ## The results -/
 
@@ -158,7 +202,8 @@ def results (s : Queue.Settings) (files : Array File) (entries : Array Engine) (
     let late := (g.players ++ g.bidders.filter (!g.players.contains ·)).filter fun id => 2 * count id < most
     if !late.isEmpty then
       provisional := provisional ++ [(s!"{g.league}|{g.stratum}", Lean.toJson (late.map name))]
-    let mut rows : Array (Array Cross.Row) := #[]
+    let mut sums : Array Cross.DealSum := #[]
+    let mut games := 0
     let mut pairs : Array (String × String × Array DealOut) := #[]
     for j in [1:g.players.size] do
       for i in [0:j] do pairs := pairs.push (g.players[j]!, g.players[i]!, #[])
@@ -166,7 +211,9 @@ def results (s : Queue.Settings) (files : Array File) (entries : Array Engine) (
       let rs ← resultsOf s d ids
       if g.league == "cross" then
         let r ← rowsOf s g d rs
-        if !r.isEmpty then rows := rows.push r
+        if !r.isEmpty then
+          sums := sums.push (Cross.dealSum g.bidders.size g.players.size r)
+          games := games + r.size
         continue
       pairs := pairs.map fun (a, b, ds) => match matchOf d.deal rs a b with
         | some x => (a, b, ds.push x)
@@ -176,7 +223,7 @@ def results (s : Queue.Settings) (files : Array File) (entries : Array Engine) (
           { stratum := g.stratum, deal := d.deal, seats := r.players.map fun x => (ps.findIdx? (· == x)).getD 0
             declarer := (r.played.declarer.map (·.val)).getD 0, points := r.played.points }
     if g.league == "cross" then
-      cross := [("cross", crossJson g name rows count boot (fnv s!"{s.seed}/cross/bootstrap").toNat)]
+      cross := [("cross", crossJson g name sums games count boot (fnv s!"{s.seed}/cross/bootstrap").toNat)]
     outs := outs ++ pairs.filterMap fun (a, b, ds) => if ds.isEmpty then none else
       some { job := { league := g.league, stratum := g.stratum, a := name a, b := name b, hi := ds.size }, deals := ds }
   let t : Tournament.Settings := { leagues := #["open", "play", "full"], games := s.games, deals, seed := s.seed, boot }

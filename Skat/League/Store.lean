@@ -188,7 +188,15 @@ structure DealGames where
   /-- `cross`: the auction three bidders came to. -/
   auctions : Array (Lineup × Nat) := #[]
   games : Array Game := #[]
+  /-- Of an entry put together from several (`merge`): the bidders and players of each. -/
+  parts : Array (Array String × Array String) := #[]
 deriving BEq, Inhabited, Repr
+
+/-- Were the line-ups of these bidders and players played, all of them in the same entry? Two engines that
+are both done with the deal but never took part together have not met on it. -/
+def DealGames.covers (d : DealGames) (bidders players : Array String) : Bool :=
+  (if d.parts.isEmpty then #[(d.bidders, d.players)] else d.parts).any fun (bs, ps) =>
+    bidders.all bs.contains && players.all ps.contains
 
 structure Engine where
   name : String
@@ -376,7 +384,10 @@ def DealGames.merge (d e : DealGames) : DealGames := Id.run do
       biddings := biddings.push b
   let union (xs ys : Array String) := xs ++ ys.filter (!xs.contains ·)
   let at_ (k : Nat) : Nat := place[k]?.getD k
-  return { d with bidders := union d.bidders e.bidders, players := union d.players e.players, biddings
+  let parts (x : DealGames) := if x.parts.isEmpty then #[(x.bidders, x.players)] else x.parts
+  return { d with parts := parts d ++ parts e
+                  bidders := union d.bidders e.bidders
+                  players := union d.players e.players, biddings
                   auctions := d.auctions ++ e.auctions.map fun (l, k) => (l, at_ k)
                   games := d.games ++ e.games.map fun g => { g with bidding := at_ g.bidding } }
 
@@ -389,9 +400,12 @@ def index (files : Array File) : Index :=
       | some old => some (old.merge d)
       | none => some d
 
-/-- What the store knows about an engine: the entry of a submission in the latest header with it. -/
+/-- What the store knows about an engine: the entry of a submission in the latest header where it
+ran. A version that failed to build or start in one shard still ran in the others, so an entry with an
+error only counts if there is no other. -/
 def lastEntry (files : Array File) (e : Engine) : Option Json :=
-  files.reverse.findSome? fun f => f.header.submissions.find? fun s =>
-    strOf (get s ["name"]) == e.name && strOf (get s ["version"]) == e.version
+  let find (ok : Json → Bool) : Option Json := files.reverse.findSome? fun f => f.header.submissions.find? fun s =>
+    strOf (get s ["name"]) == e.name && strOf (get s ["version"]) == e.version && ok s
+  (find (get · ["error"] == .null)).or (find fun _ => true)
 
 end Skat.League.Store

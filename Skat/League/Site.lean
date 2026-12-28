@@ -426,8 +426,13 @@ def byGameRatings (root : String) (lg : Json) : String :=
         | some r => ratingCell r
         | none => cell "–")
 
+/-- Where the numbers of a head-to-head table come from. -/
+def matchNote : String := "in their duplicate match"
+
+def duelNote : String := "in the games with both, as bidders for the same players or as players after the same auctions"
+
 /-- Mean difference of row minus column, from the pairs of the league. -/
-def headToHead (root : String) (lg : Json) : String := Id.run do
+def headToHead (root : String) (lg : Json) (note : String := matchNote) : String := Id.run do
   let names := (rankedOf lg).map (fun x => str (get x ["name"]))
   let pairs := arr (get lg ["pairs"])
   -- "equal" and "undecided" are the same from both sides
@@ -438,7 +443,7 @@ def headToHead (root : String) (lg : Json) : String := Id.run do
     match pairs.find? (fun p => str (get p ["a"]) == a && str (get p ["b"]) == b) with
     | some p => (num? (get p ["mean"])).map (·, fmt (get p ["mean"]), fmt (get p ["stderr"]) ++ open_ p)
     | none => (pairs.find? (fun p => str (get p ["a"]) == b && str (get p ["b"]) == a)).bind fun p =>
-      (num? (get p ["mean"])).map fun m => (-m, toString (rnd (-m)), fmt (get p ["stderr"]) ++ open_ p)
+      (num? (get p ["mean"])).map fun m => (-m, fmt (Lean.toJson (rnd (-m))), fmt (get p ["stderr"]) ++ open_ p)
   let rows := names.map fun a =>
     [cell (participantHtml root a)] ++ names.toList.map fun b =>
       if a == b then cell "<span class=\"muted\">·</span>" else
@@ -448,7 +453,7 @@ def headToHead (root : String) (lg : Json) : String := Id.run do
         cell s!"<span class=\"{cls}\">{esc ms}</span> <span class=\"muted\">± {esc se}</span>" (some m)
       | none => cell "–"
   return "<h3>Head to head</h3>\n<p class=\"muted\">Points per seat-game of the row minus the " ++
-    "column in their duplicate match, ± standard error. “Undecided”: the 95% interval contains 0; " ++
+    s!"column {note}, ± standard error. “Undecided”: the 95% interval contains 0; " ++
     "“equal”: it also lies within the margin of equal strength.</p>\n" ++
     table (["Row − column"] ++ names.toList) rows
 
@@ -581,19 +586,24 @@ def rolesSection (root : String) (lg : Json) : String :=
     table ["Participant", "Overall", "Declarer", "Defender", "Self-partner bonus"] (rows win ["self_partner"]))
 
 /-- Bidding, card play and their interaction. -/
-def crossSection (root : String) (run lg : Json) : String :=
+def crossSection (root : String) (run lg : Json) (full : Bool := true) : String :=
   if lg == .null then "" else
   let head := s!"<section id=\"cross\"><h2>Bidding × card play</h2>\n<p class=\"muted\">{esc (leagueBlurb "cross")} " ++
-    s!"{esc (fmt (get lg ["deals"]))} deals; points per seat-game better than the house agent, with 95% bootstrap " ++
-    s!"intervals; see <a href=\"{root}methods.html#cross\">Methods</a>.</p>\n" ++ provisionalNote run "cross"
+    s!"{esc (fmt (get lg ["deals"]))} deals. Bidders and players are ranked by their " ++
+    s!"<a href=\"{root}methods.html#ranking\">Copeland score and Nash average</a> from direct duels in the same games; " ++
+    s!"ratings are Seeger-Fabian points with 95% bootstrap intervals; see <a href=\"{root}methods.html#cross\">Methods</a>.</p>\n" ++ provisionalNote run "cross"
   if get lg ["error"] != .null then head ++ s!"<p>{esc (str (get lg ["error"]))}.</p>\n</section>\n" else
   let part (title k : String) : String :=
-    let rs := sortBy (arr (get lg [k])) fun r => num? (get r ["rating"])
+    let p := get lg [k]
+    let rs := rankedOf p
     let (lo, hi) := ciRange rs
-    s!"<h3>{title}</h3>\n" ++ table ["Engine", "Rating", "95% interval", "", "± s.e.", "Deals"] (rs.map fun r =>
+    s!"<h3 id=\"cross-{k}\">{title}</h3>\n" ++ rankingTable root p ++
+    "<p class=\"muted\">Rating: points per seat-game better than the house agent, on average over the field.</p>\n" ++
+    table ["Engine", "Rating", "95% interval", "", "± s.e.", "Deals"] (rs.map fun r =>
       [cell (participantHtml root (str (get r ["name"]))), numCell (get r ["rating"]),
        cell s!"[{esc (fmt (get r ["ci_low"]))}, {esc (fmt (get r ["ci_high"]))}]" (num? (get r ["ci_low"])),
-       forest r lo hi, numCell (get r ["stderr"]), numCell (get r ["deals"])])
+       forest r lo hi, numCell (get r ["stderr"]), numCell (get r ["deals"])]) ++
+    (if full then headToHead root p duelNote else "")
   let grid (title note k : String) : String :=
     let cells := arr (get lg [k])
     s!"<h3>{title}</h3>\n<p class=\"muted\">{note}</p>\n" ++
@@ -699,7 +709,8 @@ def indexPage (repoUrl : String) (runs : Array Run) : String :=
       openSection "" run ++
       String.join ((leagueTitles.drop 1).map fun (l, t) =>
         let lg := tournamentLeague run l
-        if l == "cross" then crossSection "" run lg else
+        if l == "cross" then crossSection "" run lg (full := false) ++
+          (if lg == .null then "" else "<p><a href=\"leagues/cross.html\">Head to head</a></p>\n") else
         if lg == .null then matchSection "" l t run else
         s!"<section id=\"{l}\"><h2>{esc t}</h2>\n" ++ rankingBlurb "" lg ++ rankingTable "" lg ++ tournamentBlurb "" lg ++ provisionalNote run l ++ ratingsTable "" run lg ++
         s!"<p><a href=\"leagues/{l}.html\">Ratings by game type, head to head and history</a></p>\n" ++
@@ -775,12 +786,17 @@ def submissionPage (repoUrl : String) (runs : Array Run) (name : String) : Strin
        if (str (get s ["error"])).isEmpty then numCell (get s ["failures"]) else cell "did not run"])
   let crossRated := Id.run do
     let lg := tournamentLeague last.json "cross"
-    let of (k : String) := (arr (get lg [k])).find? fun x => str (get x ["name"]) == name
+    let of (k : String) := (arr (get lg [k, "ratings"])).find? fun x => str (get x ["name"]) == name
     let own := (arr (get lg ["interaction"])).find? fun x => str (get x ["bidder"]) == name && str (get x ["player"]) == name
-    let rows := [("Bidding", of "bidding"), ("Card play", of "play"), ("Interaction of the two", own)].filterMap fun (t, r) =>
-      r.map fun r => [cell t, ratingCell r, numCell (get r ["stderr"])]
+    let place (k : String) : String :=
+      match (rankingOf (get lg [k])).find? fun x => str (get x ["name"]) == name with
+      | some p => numCell (get p ["rank"]) ++ numCell (get p ["copeland"]) ++ numCell (get p ["nash", "score"])
+      | none => cell "–" ++ cell "–" ++ cell "–"
+    let rows := [("Bidding", "bidding", of "bidding"), ("Card play", "play", of "play"),
+        ("Interaction of the two", "", own)].filterMap fun (t, k, r) =>
+      r.map fun r => [cell t, place k, ratingCell r, numCell (get r ["stderr"])]
     if rows.isEmpty then return ""
-    return "<h3>Bidding × card play</h3>\n" ++ table ["Part", "Rating [95% interval]", "± s.e."] rows.toArray ++
+    return "<h3>Bidding × card play</h3>\n" ++ table ["Part", "Rank", "Copeland", "Nash average", "Rating [95% interval]", "± s.e."] rows.toArray ++
       "<p><a href=\"../leagues/cross.html\">All engines</a></p>\n"
   let rated := String.join ((leagueTitles.drop 1).map fun (l, t) =>
     match (arr (get (tournamentLeague last.json l) ["ratings"])).find? (fun x => str (get x ["name"]) == name) with

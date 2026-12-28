@@ -54,6 +54,8 @@ structure Options where
   /-- The store of games (`queue`, `fill`, `rate`) and its settings. -/
   store : String := "games"
   queue : Queue.Settings := {}
+  /-- `queue`: half a 95% interval that needs no more deals (`Rate.precise`). -/
+  precision : Float := 1.0
   /-- Was `--leagues` given? -/
   leaguesSet : Bool := false
   /-- `fill`: start no deal after so many minutes. -/
@@ -155,6 +157,10 @@ queue, fill and rate (see Skat/League/Queue.lean; leagues open, play, cross, ful
                      in the leagues cross and full, as for the next two)
   --catch-up N       deals up to which a new engine catches up with the others (default 500)
   --growth N         new deals for everyone (default 5000); 0: only what is missing
+  --target N         no new deals after N in any case (default 5000)
+  --precision X      no new deals of a game type once the 95% interval of every pair is within X points
+                     or 10% of the difference (queue; default 1)
+  --settled LIST     leagues and game types without new deals, as queue reports them (fill), e.g. play|suit
   --rest-days N      a submission catches up with a new version at most every N days (default 28)
   --all-lineups      every line-up of players in the cross league, not a balanced part of them
   --max-shards N     shards to play a new deal in (queue; default 32)
@@ -262,6 +268,11 @@ def parseOptions : List String → Options → Except String Options
       | "--first" => do pure { o with queue.first := ← num }
       | "--catch-up" => do pure { o with queue.catchUp := ← num }
       | "--growth" => do pure { o with queue.growth := ← num }
+      | "--precision" => match (Json.parse value).toOption.bind (·.getNum?.toOption) with
+        | some x => pure { o with precision := x.toFloat }
+        | none => .error s!"{flag} expects a number"
+      | "--settled" => pure { o with queue.settled := splitList value }
+      | "--target" => do pure { o with queue.target := ← num }
       | "--rest-days" => do pure { o with queue.restDays := ← num }
       | "--shard" => match shardOf? value with
         | some p => pure { o with shard := some p }
@@ -615,20 +626,23 @@ where fields (j : Json) : List (String × Json) := match j with
 
 def fmtF (x : Float) : String := toString (round2 x)
 
-/-- The ranking and the ratings of a tournament as Markdown tables. -/
+/-- The ranking of a league as a Markdown table. -/
+def rankingMarkdown (title : String) (lg : Json) : String :=
+  s!"\n\n### {title}: ranking\n\nCopeland score: opponents beaten minus opponents lost to, " ++
+    "by the 95% interval of the mean difference. Nash: expected points per seat-game against the " ++
+    "equilibrium mix of the participants.\n\n" ++
+    table ["Rank", "Participant", "Copeland", "Won", "Lost", "Equal", "Undecided", "Nash", "95% interval", "Share of the mix"]
+      ((Tournament.arrOf (get lg ["ranking"])).map fun r =>
+        [fmt (get r ["rank"]), fmt (get r ["name"]), fmt (get r ["copeland"]), fmt (get r ["wins"]),
+         fmt (get r ["losses"]), fmt (get r ["equal"]), fmt (get r ["undecided"]), fmt (get r ["nash", "score"]),
+         s!"[{fmt (get r ["nash", "ci_low"])}, {fmt (get r ["nash", "ci_high"])}]", fmt (get r ["nash", "weight"])])
+
 def tournamentMarkdown (res : Json) : String := Id.run do
   let mut out := ""
   for (l, title) in [("play", "Play league"), ("bidding", "Bidding league"), ("full", "Full league")] do
     let lg := get res ["tournament", "leagues", l]
     if lg == .null then continue
-    out := out ++ s!"\n\n### {title}: ranking\n\nCopeland score: opponents beaten minus opponents lost to, " ++
-      "by the 95% interval of the mean difference. Nash: expected points per seat-game against the " ++
-      "equilibrium mix of the participants.\n\n" ++
-      table ["Rank", "Participant", "Copeland", "Won", "Lost", "Equal", "Undecided", "Nash", "95% interval", "Share of the mix"]
-        ((Tournament.arrOf (get lg ["ranking"])).map fun r =>
-          [fmt (get r ["rank"]), fmt (get r ["name"]), fmt (get r ["copeland"]), fmt (get r ["wins"]),
-           fmt (get r ["losses"]), fmt (get r ["equal"]), fmt (get r ["undecided"]), fmt (get r ["nash", "score"]),
-           s!"[{fmt (get r ["nash", "ci_low"])}, {fmt (get r ["nash", "ci_high"])}]", fmt (get r ["nash", "weight"])])
+    out := out ++ rankingMarkdown title lg
     let ratings := match get lg ["ratings"] with | .arr xs => xs | _ => #[]
     let sorted := ratings.qsort fun a b => Tournament.floatOf (get a ["rating"]) > Tournament.floatOf (get b ["rating"])
     out := out ++ s!"\n\n### {title}: ratings\n\nPoints per seat-game better than the house agent, " ++
@@ -779,8 +793,8 @@ def storeMarkdown (res : Json) : String := Id.run do
     out := out ++ s!"\n\n### Bidding and card play\n\n{fmt (get x ["deals"])} deals. Points per seat-game better than the " ++
       "house agent, 95% bootstrap intervals. Interaction: what a bidder and a player gain together beyond both strengths."
     if let .str e := get x ["error"] then return out ++ s!"\n\n{e}\n"
-    let part (title k : String) : String := s!"\n\n" ++ table [title, "Rating", "s.e.", "Deals"]
-      ((list x k).map fun r => [fmt (get r ["name"]), cell r, fmt (get r ["stderr"]), fmt (get r ["deals"])])
+    let part (title k : String) : String := rankingMarkdown title (get x [k]) ++ "\n\n" ++ table [title, "Rating", "s.e.", "Deals"]
+      ((list (get x [k]) "ratings").map fun r => [fmt (get r ["name"]), cell r, fmt (get r ["stderr"]), fmt (get r ["deals"])])
     let players := Tournament.arrOf (get x ["players"])
     let cells := list x "interaction"
     out := out ++ part "Bidding" "bidding" ++ part "Card play" "play" ++ "\n\n" ++
@@ -819,15 +833,17 @@ def queueCmd (o : Options) : IO UInt32 := do
   let engines ← enginesOf o
   let fresh := engines.filter fun e => (Store.lastEntry files e).isNone
   let ms := Rate.membersOf files engines
-  let todo := Queue.items s ms (Store.index files) (Queue.resting s files ms (← utcNow))
-  let missing := todo.filter (·.step < 2)
+  let idx := Store.index files
+  let settled ← if s.growth == 0 then pure #[] else Rate.settled s ms idx o.precision
+  let todo := Queue.items { s with settled } ms idx (Queue.resting s files ms (← utcNow))
+  let steps (p : Nat → Bool) : Nat := (todo.filter fun i => p i.step).size
   let most := o.planOpts.maxShards
-  let shards := if !fresh.isEmpty || missing.size < todo.size then most else min most ((missing.size + 19) / 20)
+  let shards := if fresh.isEmpty then min most ((todo.size + 19) / 20) else most
   let res := Json.mkObj [("shards", Lean.toJson shards), ("matrix", Lean.toJson (Array.range shards)),
     ("new", Lean.toJson (fresh.map (·.name))),
-    ("first", Lean.toJson (todo.filter (·.step == 0)).size),
-    ("catching_up", Lean.toJson (todo.filter (·.step == 1)).size),
-    ("new_deals", Lean.toJson (todo.size - missing.size))]
+    ("first", Lean.toJson (steps (· == 0))),
+    ("catching_up", Lean.toJson (steps fun s => s == 1 || s == 3)),
+    ("new_deals", Lean.toJson (steps (· == 2))), ("settled", Lean.toJson settled)]
   if let some f := o.json then IO.FS.writeFile f (res.compress ++ "\n")
   IO.println res.pretty
   return 0
@@ -849,13 +865,32 @@ def fillCmd (o : Options) : IO UInt32 := do
     entrants.map fun e => { engine := { name := e.name, version := versionOf e.name }, hello := some e.hello }
   let idx := Store.index files
   let todo := Queue.shard (Queue.items s ms idx (Queue.resting s files ms (← utcNow))) shard shards
-  IO.eprintln s!"== shard {shard} of {shards}: {(todo.filter (·.step < 2)).size} deals missing, {(todo.filter (·.step == 2)).size} new"
+  IO.eprintln s!"== shard {shard} of {shards}: {(todo.filter (·.step != 2)).size} deals missing, {(todo.filter (·.step == 2)).size} new"
   -- the leagues take turns: every league has processes and statistics of its own
   let seats : Array (Tournament.Entrant × String) ← entrants.flatMapM fun e => Queue.leagues.mapM fun l => do
     return ({ e with sub := ← Submission.new e.sub.cmd e.sub.limits (← Stats.new) }, l)
   let mut opened : Array (String × Json) := #[]
   let mut counters : Array (String × String × Tournament.LeagueCounters) := #[]
   let mut deals : Array Store.DealGames := #[]
+  let write (subs : Array Json) (deals : Array Store.DealGames) : IO Unit := do
+    let file : Store.File :=
+      { header := { seed := s.seed, date := ← utcNow, commit := ← commitOf o, engines := ms.map (·.engine), submissions := subs
+                    config := Json.mkObj [("positions", Lean.toJson o.cfg.positions),
+                      ("timeout_ms", Lean.toJson o.cfg.limits.requestMs),
+                      ("hello_timeout_ms", Lean.toJson o.cfg.limits.helloMs), ("sandbox", sandboxJson o)] }
+        deals }
+    let text ← IO.ofExcept file.text
+    IO.FS.writeFile (out ++ ".part") text
+    IO.FS.rename (out ++ ".part") out
+  -- every few minutes the games so far are written, so that a run that is stopped does not lose them
+  let sofar ← Std.Mutex.new ((#[] : Array Store.DealGames), ← IO.monoMsNow)
+  let early ← submissionsJson started #[]
+  let keep (d : Store.DealGames) : IO Unit := sofar.atomically do
+    let (ds, last) ← get
+    let now ← IO.monoMsNow
+    let due := now ≥ last + 300000
+    set (ds.push d, if due then now else last)
+    if due then write early (ds.push d)
   try
     -- the open league once per version, with the process of the handshake
     for (t, st, err) in started do
@@ -874,7 +909,8 @@ def fillCmd (o : Options) : IO UInt32 := do
         | throw (IO.userError s!"unknown engine {id}")
       let some tally := (e.tallies.find? (·.1 == league)).map (·.2) | throw (IO.userError s!"no tally for {league}")
       seatAgent e.sub e.hello tally seed (← AI.houseAgent seed) bids plays
-    deals ← Queue.run s todo idx factory o.cfg.parallel (o.minutes.map (t0 + · * 60000)) fun n => do
+    deals ← Queue.run s todo idx factory o.cfg.parallel (o.minutes.map (t0 + · * 60000)) fun n d => do
+      keep d
       if n % 10 == 0 || n == todo.size then IO.eprintln s!"  {n} deals"
     for (e, l) in seats do
       counters := counters.push (e.name, l, ← Tournament.countersOf e l 0)
@@ -892,13 +928,7 @@ def fillCmd (o : Options) : IO UInt32 := do
     match opened.find? fun (n, _) => get x ["name"] == Json.str n with
     | some (_, r) => x.setObjVal! "open" r
     | none => x
-  let file : Store.File :=
-    { header := { seed := s.seed, date := ← utcNow, commit := ← commitOf o, engines := ms.map (·.engine), submissions := subs
-                  config := Json.mkObj [("positions", Lean.toJson o.cfg.positions),
-                    ("timeout_ms", Lean.toJson o.cfg.limits.requestMs),
-                    ("hello_timeout_ms", Lean.toJson o.cfg.limits.helloMs), ("sandbox", sandboxJson o)] }
-      deals }
-  IO.FS.writeFile out (← IO.ofExcept file.text)
+  write subs deals
   IO.eprintln s!"== wrote {deals.size} deals, {deals.foldl (fun n d => n + d.games.size) 0} games to {out}"
   return 0
 
