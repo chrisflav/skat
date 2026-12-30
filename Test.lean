@@ -5,6 +5,7 @@ import Skat.League.Site
 import Skat.League.Tournament
 import Skat.League.Ranking
 import Skat.League.CrossPlay
+import Skat.League.Rate
 import Skat.League.Assets
 import Skat.League.Sandbox
 import Skat.League.Play
@@ -1774,6 +1775,230 @@ def testPlay : TestM Unit := do
 
 end Play
 
+section Store
+open Skat.League Skat.League.Store Skat.League.Queue
+
+/-- A submission that can do everything, for all game types unless given. -/
+def testMember (name : String) (version : String := "1") (caps : Array String := #["bidding", "play"])
+    (games : Array String := #["suit", "grand", "null"]) : Member :=
+  { engine := { name, version }
+    hello := some { protocol := 1, name, capabilities := caps, games, patterns := games.filterMap Protocol.patternOf? } }
+
+/-- Fast agents: names starting with `b` bid up to 20, the others by the rule of thumb. -/
+def testFactory (_ : String) : Factory := fun id bids _ seed => do
+  let a ← AI.simpleAgent id (if id.length % 2 == 0 then .firstLegal else .random) seed
+  return if bids && id.startsWith "b" then { a with bid := fun _ v => pure (if v ≤ 20 then some v else none) } else a
+
+/-- The games of a deal in an order that does not depend on how they were written. -/
+def sortedGames (d : DealGames) : List String :=
+  ((d.games.map fun g => s!"{repr d.biddings[g.bidding]?} {g.players} {g.cards}").qsort (· < ·)).toList
+
+def testStore : TestM Unit := do
+  check "store: numbers" ([0, 1, 63, 64, 4095, 123456789012345678901234567890].all fun n => ofText (toText n) == some n)
+  -- random games, bid and played, come back from the store the same
+  for seed in [0:60] do
+    let deal := (Deal.random (Rng.ofSeed seed)).1
+    let mk (k : Nat) : IO Agent := testFactory "" (if k == 0 then "b" else "random") true true (7 * seed + k)
+    let agents := #v[← mk 0, ← mk 1, ← mk 2]
+    let (a, b, events) ← recordBidding agents deal
+    let (a', events') ← replayBidding deal b
+    check "store: an auction again" (a'.map (·.contract) == a.map (·.contract) && a'.map (·.hands) == a.map (·.hands)
+      && a'.map (·.history) == a.map (·.history) && events'.map answerOf == events.map answerOf) b.answers
+    match biddingOf (biddingJson b) with
+    | .ok c => check "store: an auction as JSON" (b == c)
+    | .error e => check "store: an auction as JSON" false e
+    let some x := a | continue
+    let r ← playAuctioned agents deal x
+    match cardsOf a r with
+    | .error e => check "store: a game as text" false e
+    | .ok cards =>
+      check "store: a game is short" (cards.length ≤ 16) cards
+      match resultOf deal a' cards with
+      | .ok p => check "store: the result of a game again" (p.points == r.tournamentPoints &&
+          p.result.map (·.declarerPoints) == r.result.map (·.declarerPoints)) cards
+      | .error e => check "store: the result of a game again" false e
+      check "store: a number above every game is refused" ((resultOf deal a' (cards ++ "zzzzzzzzzzzzzzzzzzzz")).toOption.isNone)
+        s!"{(biddingJson b).compress} {cards}"
+  -- a null game above its value is not played, and any players score the same
+  let deal := (Deal.random (Rng.ofSeed 5)).1
+  let high : Agent := { limitAgent 24 with playHand := fun _ _ => pure false, declare := fun _ _ _ => pure { kind := .null }
+                                           discard := fun _ t _ => pure (CardSet.ofArray (t.toArray.extract 0 2)) }
+  let (a, b, _) ← recordBidding #v[high, high, limitAgent 0] deal
+  let r ← playAuctioned #v[high, high, limitAgent 0] deal a.get!
+  check "store: a contract that cannot be played" (b.declared.any (·.1 == "null") && !playable a.get! &&
+    (cardsOf a r).toOption == some "" && (resultOf deal a "").toOption.map (·.points) == some r.tournamentPoints)
+
+/-- The harness version covers these games: if this fails because of an intended change of the
+rules, the deals or the house agent, raise `Store.harnessVersion` and update the numbers. -/
+def testHarnessVersion : TestM Unit := do
+  let deal := Tournament.dealOf 1 "full" "deals" 1
+  let ag := #v[← AI.houseAgent 7, ← AI.houseAgent 8, ← AI.houseAgent 9]
+  let (a, b, _) ← recordBidding ag deal
+  let cards ← match a with
+    | some x => do IO.ofExcept (cardsOf a (← playAuctioned ag deal x))
+    | none => pure ""
+  check "store: harness version" (harnessVersion == 1 && (biddingJson b).compress ++ cards == "[\"18+20+pp\",\"spades\",\"HK HA\"]5tBm91LO")
+    ((biddingJson b).compress ++ cards)
+
+def testQueue : TestM Unit := do
+  check "queue: a Latin square of line-ups" ((List.range 3).all fun d =>
+    let ls := lineups #["a", "b", "c"] 3 d
+    ls.size == 9 && ["a", "b", "c"].all fun x => (List.range 3).all fun k => (ls.filter (·[k]! == x)).size == 3)
+  let all := (List.range 3).toArray.flatMap (lineups #["a", "b", "c"] 3)
+  check "queue: together they are all" (all.toList.eraseDups.length == 27)
+  check "queue: days" (dayOf "2027-01-01" == (dayOf "2026-12-31T10:00:00Z").map (· + 1) &&
+    dayOf "2028-03-01" == (dayOf "2028-02-28").map (· + 2) && dayOf "" == none)
+  let s : Queue.Settings := { first := 2, catchUp := 4, growth := 3 }
+  let old := { s with growth := 0 }
+  -- one run: its queue, and the files with its games (written and read again)
+  let go (s : Queue.Settings) (files : Array File) (ms : Array Member) (date : String) :
+      TestM (Array Item × Array File) := do
+    let todo := items s ms (index files) (resting s files ms date)
+    let deals ← Queue.run s todo (index files) testFactory 2
+    let f : File := { header := { date, engines := ms.map (·.engine) }, deals }
+    match f.text.bind (File.parse · 1) with
+    | .error e => check "queue: the file is read again" false e; return (todo, files)
+    | .ok g =>
+      check "queue: the file is read again" (g.deals.map sortedGames == deals.map sortedGames &&
+        g.deals.map (·.auctions.size) == deals.map (·.auctions.size) && g.deals.map (·.key) == deals.map (·.key))
+      return (todo, files.push g)
+  let count (f : File) (l : String) (p : DealGames → Nat) := f.deals.foldl (fun n d => if d.league == l then n + p d else n) 0
+  let house : Member := { engine := house }
+  let few := #[house, testMember "alpha", testMember "suits" "1" #["play"] #["suit"]]
+  let (todo, files) ← go s #[] few "2026-12-01T00:00:00Z"
+  -- play: 3 deals each of suit (3 engines), grand and null (2); cross and full: 6 deals
+  check "queue: new deals" (todo.size == 9 + 6 + 6 && todo.all (·.step == 2)) s!"{todo.size}"
+  check "queue: every line-up of the play league" (count files[0]! "play" (·.games.size) == 3 * 27 + 3 * 8 + 3 * 8)
+  check "queue: full: six seatings of the pair" (count files[0]! "full" (·.games.size) == 6 * 6)
+  check "queue: cross: every line-up of bidders" (count files[0]! "cross" (·.auctions.size) == 6 * 8)
+  let (todo, files) ← go old files few "2026-12-02T00:00:00Z"
+  check "queue: nothing is played twice" todo.isEmpty
+  -- a new engine: the first deals, then catching up; only line-ups with it
+  let more := few.push (testMember "beta")
+  let (todo, files) ← go old files more "2026-12-03T00:00:00Z"
+  check "queue: a new engine first" ((todo.map (·.step)).toList == List.replicate 14 0 ++ List.replicate 7 1)
+    s!"{(todo.map (·.step)).toList}"
+  check "queue: only games of the new engine" (files.back!.deals.all fun d => d.league != "play" && d.league != "full" ||
+    d.games.all (·.players.contains "beta@1"))
+  check "queue: as many as all line-ups less the old ones"
+    (count files.back! "play" (·.games.size) == 3 * (64 - 27) + 6 * (27 - 8))
+  -- the store now has every line-up of every deal once
+  let dup := (index files).fold (init := 0) fun n _ d =>
+    n + d.games.size - (d.games.map fun g => (g.bidding, g.players)).toList.eraseDups.length
+  check "queue: no game twice" (dup == 0)
+  -- another version soon after: only the first deals; later the rest
+  let bumped := few.push (testMember "beta" "2")
+  let (todo, files) ← go old files bumped "2026-12-10T00:00:00Z"
+  check "queue: a version soon after another" (todo.size == 14 && todo.all (·.step == 0)) s!"{todo.size}"
+  let (todo, _) ← go old files bumped "2027-02-10T00:00:00Z"
+  check "queue: it catches up later" (todo.size == 7 && todo.all (·.step == 1)) s!"{todo.size}"
+  -- the end of the new deals, and then the rest of the old ones for late engines
+  let todo := items { old with growth := 9, target := 3 } few (index files)
+  check "queue: no new deals after the target" todo.isEmpty s!"{todo.size}"
+  let todo := items { old with growth := 9, target := 2, catchUp := 2 } more (index (files.extract 0 1))
+  check "queue: a late engine gets all old deals in the end" ((todo.map (·.step)).toList == List.replicate 14 0 ++ List.replicate 7 3)
+    s!"{(todo.map (·.step)).toList}"
+  -- no new deals where the results are precise
+  let idx1 := index (files.extract 0 1)
+  let st ← Rate.settled { s with catchUp := 3 } few idx1 1000
+  check "queue: precise enough" (st == #["play|suit", "play|grand", "play|null", "cross|deals", "full|deals"]) s!"{st}"
+  check "queue: too few deals to tell" ((← Rate.settled { s with catchUp := 4 } few idx1 1000).isEmpty)
+  let todo := items { s with settled := #["play|suit", "cross|deals"] } few idx1
+  check "queue: no new deals where it is settled" (todo.size == 3 + 3 + 6 && todo.all fun i => i.group.key != "play|suit" && i.group.league != "cross")
+    s!"{todo.size}"
+  check "queue: a large difference needs less precision" (Rate.precise 0.5 20 1.9 && !Rate.precise 0.5 3 0.6 && Rate.precise 0.5 0 0.5)
+  -- engines that were done with a deal at different times, one of them absent, still meet: every
+  -- line-up is there once, as if all had been there from the start
+  let every := { s with allLineups := true }
+  let abs := #[house, testMember "alpha", testMember "beta"]
+  let (_, fs) ← go every #[] (abs.extract 0 2) "2026-12-01T00:00:00Z"
+  let (_, fs) ← go { every with growth := 0 } fs #[house, testMember "beta"] "2026-12-02T00:00:00Z"
+  let (todo, fs) ← go { every with growth := 0 } fs abs "2026-12-03T00:00:00Z"
+  check "queue: engines that never met are missing" (!todo.isEmpty)
+  let (_, atOnce) ← go every #[] abs "2026-12-01T00:00:00Z"
+  let close (x : Float) := Rate.settled { every with catchUp := 3 } abs (index atOnce) x
+  check "queue: not precise yet" ((← close 0.001).size < 5 && (← close 1000).size == 5) s!"{← close 0.001}"
+  let played (fs : Array File) : List String := (((index fs).toArray.map fun (k, d) =>
+    s!"{k}: {sortedGames d} {((d.auctions.map fun (l, i) => s!"{l}{repr d.biddings[i]?}").qsort (· < ·)).toList}").qsort (· < ·)).toList
+  check "queue: the same games in any order of arrival" (played fs == played atOnce)
+  let (todo, _) ← go { every with growth := 0 } fs abs "2026-12-04T00:00:00Z"
+  check "queue: then nothing is missing" todo.isEmpty s!"{todo.size}"
+  let all := items s more {}
+  check "queue: shards split the items" ((shard all 0 3).size + (shard all 1 3).size + (shard all 2 3).size == all.size)
+  -- the results of the store
+  let entries := #[("alpha", "1"), ("suits", "1"), ("beta", "1")].map fun (n, v) => ({ name := n, version := v } : Engine)
+  let sub (m : Member) : Lean.Json := Lean.Json.mkObj [("name", .str m.engine.name), ("version", .str m.engine.version),
+    ("capabilities", Lean.toJson (m.hello.map (·.capabilities))), ("games", Lean.toJson (m.hello.map (·.games)))]
+  let files := files.modify (files.size - 1) fun f => { f with header.submissions := (more.extract 1 9).map sub }
+  let res ← Rate.results s files entries 50 "2026-12-11T00:00:00Z" "abc"
+  let lg (path : List String) := Tournament.get res (["tournament", "leagues"] ++ path)
+  check "rate: play league" ((Tournament.arrOf (lg ["play", "ratings"])).size == 4 && (Tournament.arrOf (lg ["play", "pairs"])).size == 6)
+  check "rate: roles" ((Tournament.arrOf (lg ["play", "roles", "ratings", "points", "ratings"])).size == 4)
+  check "rate: full league" ((Tournament.arrOf (lg ["full", "ratings"])).size == 3)
+  check "rate: cross league" ((Tournament.arrOf (lg ["cross", "bidding", "ratings"])).size == 3 &&
+    (Tournament.arrOf (lg ["cross", "bidding", "ranking"])).size == 3 && (Tournament.arrOf (lg ["cross", "play", "pairs"])).size == 3 &&
+    (Tournament.arrOf (lg ["cross", "interaction"])).size == 9) (lg ["cross"]).compress
+  let broken := (sub (testMember "alpha")).setObjVal! "error" (.str "the build failed")
+  let flaky := files.push { header := { date := "2026-12-12", submissions := #[broken] }, deals := #[] }
+  check "store: a version that failed once still takes part" ((Rate.membersOf flaky entries).size == 4 &&
+    (Rate.membersOf #[flaky.back!] entries).size == 1 && (lastEntry #[flaky.back!] entries[0]!).isSome)
+  check "rate: an entry that never ran" (Tournament.get ((Tournament.arrOf (Tournament.get
+    (← Rate.results s files (entries.push { name := "gamma", version := "1" }) 0 "" "") ["submissions"]))[3]!) ["error"] != .null)
+
+/-- Rows of made-up games whose leads follow the model exactly. -/
+def testCross : TestM Unit := do
+  let (nb, np) := (3, 2)
+  let v : Array Float := #[0, 4, 6, 1, -2, 5]
+  let deals := (Array.range 6).map fun d => Id.run do
+    let mut rows : Array Cross.Row := #[]
+    for b in lineupsOf nb do
+      for p in lineupsOf np do
+        if (p[0]! + p[1]! + p[2]! + d) % 2 != 0 then continue
+        let x (s : Nat) : Float := v[b[s]! * np + p[s]!]!
+        -- points whose leads are the model's: 2 x each seat, less than the others share, times 30
+        rows := rows.push { bidders := b, players := p
+                            points := (Array.range 3).map fun s => (20.0 * x s).toInt64.toInt + 100 * d * s }
+    return rows
+  match Cross.rate nb np (deals.map (Cross.dealSum nb np)) 50 1 with
+  | none => check "cross: fitted" false
+  | some r =>
+    let near3 (xs : Array Rating.Rated) (ys : Array Float) : Bool :=
+      xs.size == ys.size && (xs.zip ys).all fun (x, y) => (x.rating / 20.0 - y).abs < 1e-6 && x.stderr < 1e-4
+    -- rows (0,4), (6,1), (-2,5): means 2, 3.5, 1.5; columns 4/3 and 10/3; all 7/3
+    check "cross: values" (near3 r.values.flatten v) s!"{r.values.flatten.map (·.rating)}"
+    check "cross: bidding" (near3 r.bidding #[0, 1.5, -0.5])
+    check "cross: play" (near3 r.play #[0, 2])
+    check "cross: interaction" (near3 r.interaction.flatten #[-1, 1, 3.5, -3.5, -2.5, 2.5]) s!"{r.interaction.flatten.map (·.rating)}"
+    -- the duels are the differences of the parts, without the model
+    let duels (k : Ranking.Ranking) : List Float := (k.leads.map fun l => (l.diff.rating / 20.0 * 1000).round / 1000).toList
+    check "cross: duels of the bidders" (duels r.bidRanking == [1.5, -0.5, -2]) s!"{duels r.bidRanking}"
+    check "cross: duels of the players" (duels r.playRanking == [2])
+    check "cross: ranking" ((r.bidRanking.places.map fun p => (p.who, p.copeland)) == #[(1, 2), (0, 0), (2, -2)] &&
+      (r.playRanking.places.map (·.who)) == #[1, 0] && near r.bidRanking.places[0]!.nash.rating 0)
+  -- engines that were in no game together have no duel
+  check "cross: no duel" ((Cross.duels 3 (·.players) #[{ bidders := #[0, 0, 0], players := #[0, 1, 1], points := #[30, 0, 0] }]).map (·.isNaN)
+    == #[false, true, true])
+  -- a deal does not count more because more line-ups were played on it
+  let row (b p : Array Nat) (points : Array Int) : Cross.Row := { bidders := b, players := p, points }
+  let ps := #[#[0, 0, 0], #[0, 0, 1], #[0, 1, 0], #[1, 0, 0]]
+  let won := ps.flatMap fun p => #[row #[0, 0, 1] p #[0, 0, 60], row #[0, 1, 0] p #[0, 60, 0], row #[1, 0, 0] p #[60, 0, 0]]
+  let none_ := won.map fun r => { r with points := #[0, 0, 0] }
+  let rated (xs : Array (Array Cross.Row)) := (Cross.rate 2 2 (xs.map (Cross.dealSum 2 2)) 0 1).map fun r => (r.bidding[1]!.rating * 1000).round
+  check "cross: every deal has the same weight" (rated #[won, none_] == some 30000 && rated #[won, none_ ++ none_ ++ none_] == some 30000)
+    s!"{rated #[won, none_]} {rated #[won, none_ ++ none_]}"
+  check "cross: not enough games" (Cross.rate 2 2 #[Cross.dealSum 2 2 #[{ bidders := #[0, 1, 0], players := #[0, 0, 0], points := #[0, 40, 40] }]] 5 1).isNone
+where lineupsOf (n : Nat) : Array (Array Nat) := (Array.range (n * n * n)).map fun k => #[k / (n * n), k / n % n, k % n]
+
+/-- Pairs that did not play all deals. -/
+def testLateEngines : TestM Unit := do
+  let gap := Rating.notPlayed
+  let st : Rating.Stratum := { deals := 4, pairs := #[(1, 0, #[1, 3, 2, 2]), (2, 0, #[gap, gap, 5, 7])] }
+  let r := Rating.rate 3 #[st] 200 1
+  check "ratings: deals that were not played do not count" ((r[1]!.any (near ·.rating 2.0)) && r[2]!.any (near ·.rating 6.0))
+  let k := Ranking.rank 3 #[st] 200 1
+  check "ranking: a late engine" (k.places.size == 3 && k.places[0]!.who == 2 && k.leads.all fun l => !l.diff.lo.isNaN && !l.diff.hi.isNaN)
+end Store
+
 def main : IO UInt32 := do
   let ((), t) ← (do
     testRules
@@ -1797,6 +2022,11 @@ def main : IO UInt32 := do
     testRanking
     testCrossPlay
     testShards
+    testStore
+    testHarnessVersion
+    testQueue
+    testCross
+    testLateEngines
     testPlay).run {}
   IO.println s!"{t.passed} passed, {t.failed} failed"
   return if t.failed == 0 then 0 else 1

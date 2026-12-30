@@ -461,8 +461,8 @@ def pairStrata (members : Array (Array Nat)) (deals : Array (Array (Array GameOu
     Array Rating.Stratum :=
   (members.zip deals).map fun (ms, ds) =>
     let prs := ms.flatMap fun a => (ms.filter (· < a)).filterMap fun b =>
-      let diffs := ds.filterMap (pairDiff · a b)
-      if diffs.size != ds.size || diffs.isEmpty then none else some (a, b, diffs)
+      let diffs := ds.map fun d => (pairDiff d a b).getD Rating.notPlayed
+      if (Rating.played diffs).isEmpty then none else some (a, b, diffs)
     { deals := ds.size, pairs := prs }
 
 /-! ## Report -/
@@ -478,10 +478,10 @@ def ratingsJson (s : Settings) (names : Array String) (sts : Array (String × Ar
     (gs : Array GameOut) (seed : Nat) : Json := Id.run do
   let n := names.size
   let gs := gs.filter fun g => sts.any (·.1 == g.stratum)
+  let byDeal : Std.HashMap (String × Nat) (Array GameOut) := gs.foldl (init := {}) fun m g =>
+    m.alter (g.stratum, g.deal) fun xs => some ((xs.getD #[]).push g)
   let deals := sts.map fun (st, _) =>
-    (List.range s.deals).toArray.filterMap fun i =>
-      let d := gs.filter fun g => g.stratum == st && g.deal == i
-      if d.isEmpty then none else some d
+    ((byDeal.toArray.filter (·.1.1 == st)).qsort (·.1.2 < ·.1.2)).map (·.2)
   let pairs := Rating.rate n (pairStrata (sts.map (·.2)) deals) s.boot (seed + 1)
   let played (k : Nat) : Nat := gs.foldl (fun acc g => if g.seats.contains k then acc + 1 else acc) 0
   let rows (r : Result) (extra : Nat → List (String × Json)) : Json :=

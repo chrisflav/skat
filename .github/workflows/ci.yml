@@ -67,6 +67,19 @@ jobs:
             --path examples/house --path examples/random-python --markdown crossplay.md
           cat crossplay.md >> "$GITHUB_STEP_SUMMARY"
 
+      # The store of games: two shards fill it, a third run adds an engine that
+      # joins later, and a last one finds nothing to do.
+      - name: Playing what is missing
+        run: tests/store/test.sh
+
+      # examples/house is the house agent over the protocol, and not on the
+      # leaderboard, because it plays the same: every difference must be 0.
+      - name: The house agent over the protocol
+        run: |
+          .lake/build/bin/skat-league run --no-build --quiet --leagues full --deals 3 --parallel 4 \
+            --path examples/house --json house.json > /dev/null
+          jq -e '.submissions[0].leagues.full.diff | .mean == 0 and .stderr == 0' house.json
+
       # skat-league play: a scripted browser plays sessions against submissions
       # through the HTTP transport (the tests of `lake test` cover the rest);
       # the page's script at least parses.
@@ -86,7 +99,9 @@ jobs:
       # The Leaderboard workflow's fetch of the published history, against a
       # local web server.
       - name: Fetching the published history
-        run: tests/fetch-runs/test.sh
+        run: |
+          tests/fetch-runs/test.sh
+          tests/fetch-games/test.sh
 
       # Assets: release downloads with the real curl against a local HTTPS
       # server standing in for GitHub (redirects, caps, hashes, the cache), and
@@ -214,6 +229,28 @@ jobs:
           .lake/build/bin/skat-league merge --shards tshards --game-records --json records.json > /dev/null
           jq -e '(.game_records | length) == 6 * ([.tournament.leagues[].pairs[].deals] | add)' records.json
           jq -e '[.submissions[] | select(.name == "asset-submission") | .assets.bytes] == [4601]' tournament.json
+
+      # The path of the Leaderboard: the store of games filled in two shards in
+      # containers, rated, and the site from it.
+      - name: The store of games in containers
+        run: |
+          mkdir -p sgames sruns
+          small="--games suit --first 1 --store sgames --path examples/random-python --path examples/house"
+          for k in 0 1; do
+            .lake/build/bin/skat-league fill --sandbox docker --quiet --leagues play,full,cross \
+              $small --growth 0 --minutes 30 --parallel 2 --shard "$k/2" --json "shard$k.jsonl"
+          done
+          mv shard0.jsonl shard1.jsonl sgames/
+          .lake/build/bin/skat-league rate $small --boot 100 --json sruns/store.json --markdown store.md
+          cat store.md >> "$GITHUB_STEP_SUMMARY"
+          jq -e '[.submissions[] | select(.error)] | length == 0' sruns/store.json
+          jq -e '.tournament.leagues.play.ranking | length == 3' sruns/store.json
+          jq -e '.tournament.leagues.cross | .bidding.ranking, .play.ranking | length == 2' sruns/store.json
+          .lake/build/bin/skat-league queue $small --leagues play,full,cross --growth 0 --json queue.json
+          jq -e '.shards == 0' queue.json
+          gzip -9 -n sgames/*.jsonl
+          .lake/build/bin/skat-site --runs sruns --games sgames --out "$RUNNER_TEMP/ssite"
+          jq -e 'length == 2' "$RUNNER_TEMP/ssite/data/games.json"
 
       - name: No container is left
         if: always()

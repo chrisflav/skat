@@ -501,10 +501,14 @@ def leagueJson (s : Settings) (l : String) (ps : Array Participant) (outs : Arra
   let idx (n : String) : Nat := (ps.findIdx? (·.name == n)).getD 0
   let ps2 := pairs ps
   let stratum (st : String) : Rating.Stratum :=
+    let mine := outs.filter fun o => o.job.league == l && o.job.stratum == st
+    -- the deals of any pair; a pair may lack some (an engine that joined the leaderboard later)
+    let deals := (Std.HashSet.ofArray (mine.flatMap fun o => o.deals.map (·.i))).toArray.qsort (· < ·)
     let prs := ps2.filterMap fun (a, b) =>
-      let ds := pairDiffs outs l st a.name b.name
-      if ds.isEmpty then none else some (idx a.name, idx b.name, ds)
-    { deals := (prs.map fun (_, _, ds) => ds.size).foldl max 0, pairs := prs }
+      let ds : Std.HashMap Nat Float := (mine.filter fun o => o.job.a == a.name && o.job.b == b.name).foldl
+        (init := {}) fun m o => o.deals.foldl (fun m d => m.insert d.i d.diff) m
+      if ds.isEmpty then none else some (idx a.name, idx b.name, deals.map (ds.getD · Rating.notPlayed))
+    { deals := deals.size, pairs := prs }
   let all := sts.map stratum
   let bootSeed := (fnv s!"{s.seed}/{l}/bootstrap").toNat
   -- the seed of the ratings: both use the same resampled deals

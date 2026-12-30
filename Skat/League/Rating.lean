@@ -27,11 +27,18 @@ percentiles (nearest rank). Everything depends on the data and the seed only.
 
 namespace Skat.League.Rating
 
+/-- Stands for the result of a deal that a pair did not play. -/
+def notPlayed : Float := 0.0 / 0.0
+
+/-- The results of the deals that were played. -/
+def played (ds : Array Float) : Array Float := ds.filter (!·.isNaN)
+
 /-- Results of the pairs on the deals of one stratum. -/
 structure Stratum where
   /-- Deals of the stratum. -/
   deals : Nat
-  /-- `(i, j, diffs)`: per deal, `i` minus `j`; `diffs.size == deals`. -/
+  /-- `(i, j, diffs)`: per deal, `i` minus `j`; `diffs.size == deals`, `notPlayed` for a deal the
+  pair did not play (an engine that joined later). -/
   pairs : Array (Nat × Nat × Array Float)
 deriving Inhabited
 
@@ -124,6 +131,7 @@ def pairMeans (strata : Array Stratum) : Array PairMean := Id.run do
   let mut out : Array (Nat × Nat × Nat × Float) := #[]
   for s in strata do
     for (i, j, ds) in s.pairs do
+      let ds := played ds
       let sum := ds.foldl (· + ·) 0.0
       out := match out.findIdx? fun (a, b, _, _) => a == i && b == j with
         | some k => out.modify k fun (a, b, n, t) => (a, b, n + ds.size, t + sum)

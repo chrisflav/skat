@@ -126,13 +126,26 @@ def playCards (agents : Vector Agent 3) (contract : Contract) (declarer : Seat) 
       say log s!"  {state.trick.leader.name} takes the trick"
   return state
 
-/-- Play one deal with the three agents in seats forehand, middlehand, rearhand. -/
-def playDeal (agents : Vector Agent 3) (deal : Deal) (log : Log := none) : IO DealRecord := do
+/-- A deal after the auction, the skat and the declaration. -/
+structure Auctioned where
+  declarer : Seat
+  bid : Nat
+  contract : Contract
+  /-- The hands after the declarer put two cards away. -/
+  hands : Vector CardSet 3
+  /-- The cards put away, or the untouched skat of a hand game. -/
+  skat : CardSet
+  /-- The highest value each seat bid or held. -/
+  history : Vector Nat 3
+deriving Inhabited
+
+/-- The auction, the skat and the declaration of a deal; `none` if all pass. -/
+def bidDeal (agents : Vector Agent 3) (deal : Deal) (log : Log := none) : IO (Option Auctioned) := do
   for k in [0:3] do
     let s := seatOf k
     agents[s].newDeal s deal.hands[s]
   let (won, history) ← auction agents deal.hands log
-  let some (declarer, bid) := won | return { deal }
+  let some (declarer, bid) := won | return none
   let view : AuctionView := { seat := declarer, hand := deal.hands[declarer], history }
   let agent := agents[declarer]
   let handGame ← agent.playHand view bid
@@ -149,6 +162,12 @@ def playDeal (agents : Vector Agent 3) (deal : Deal) (log : Log := none) : IO De
   let contract ← agent.declare { view with hand := hands[declarer] } bid handGame
   let contract := Contract.normalize { contract with hand := handGame }
   say log s!"{declarer.name} plays {contract} (bid {bid})"
+  return some { declarer, bid, contract, hands, skat, history }
+
+/-- The announcement and the card play after `bidDeal`, by agents that have seen the auction. -/
+def playAuctioned (agents : Vector Agent 3) (deal : Deal) (a : Auctioned) (log : Log := none) :
+    IO DealRecord := do
+  let { declarer, bid, contract, hands, skat, history } := a
   let shown := if contract.ouvert then some hands[declarer] else none
   tell agents (.declared declarer contract shown)
   -- a null game below the bid cannot be played (ISkO 3.4.4)
@@ -166,5 +185,10 @@ def playDeal (agents : Vector Agent 3) (deal : Deal) (log : Log := none) : IO De
     agents[seatOf k].finish result
   return { deal, declarer := some declarer, bid, contract := some contract, skat
            tricks := state.tricks, result := some result }
+
+/-- Play one deal with the three agents in seats forehand, middlehand, rearhand. -/
+def playDeal (agents : Vector Agent 3) (deal : Deal) (log : Log := none) : IO DealRecord := do
+  let some a ← bidDeal agents deal log | return { deal }
+  playAuctioned agents deal a log
 
 end Skat

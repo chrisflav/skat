@@ -7,7 +7,7 @@ import Skat.League.Manifest
 `skat-site` turns the results of `skat-league run --json` into a static
 website: plain HTML and CSS with a few lines of JavaScript to sort tables.
 
-* `index.html`: the latest run, per league (open, play, bidding, full) and per
+* `index.html`: the latest run, per league (open, play, cross, full) and per
   game type: correctness, strength (Δ ± standard error), time per position or
   decision (median, 95th percentile), peak memory, code size, model size
   (the bytes of the assets), language,
@@ -118,7 +118,7 @@ def page (root title body : String) : String :=
 <a class=\"brand\" href=\"{root}index.html\">Skat engine leaderboard</a>
 <a href=\"{root}index.html\">Results</a>
 <a href=\"{root}leagues/play.html\">Play</a>
-<a href=\"{root}leagues/bidding.html\">Bidding</a>
+<a href=\"{root}leagues/cross.html\">Bidding × play</a>
 <a href=\"{root}leagues/full.html\">Full</a>
 <a href=\"{root}runs.html\">Runs</a>
 <a href=\"{root}methods.html\">Methods</a>
@@ -299,12 +299,14 @@ def listText (j : Json) : String := ", ".intercalate ((arr j).toList.map fun x =
 /-! ## The overview -/
 
 def leagueTitles : List (String × String) :=
-  [("open", "Open league"), ("play", "Play league"), ("bidding", "Bidding league"), ("full", "Full league")]
+  [("open", "Open league"), ("play", "Play league"), ("cross", "Bidding × card play"),
+   ("full", "Full league"), ("bidding", "Bidding league")]
 
 def leagueBlurb (l : String) : String :=
   match l with
   | "open" => "Double-dummy positions (all cards open), every answer checked against the reference solver."
   | "play" => "Card play in games whose declarer and contract the harness sets, against house agents. Δ is Seeger-Fabian points per seat-game of the submission minus the house agent on the same deals and seats."
+  | "cross" => "Every seat has a bidder and a card player, which may be different engines, in every combination. This separates how well an engine bids, how well it plays the cards, and how well the two fit together."
   | "bidding" => "Auction, skat and declaration; the house agent plays the cards. Δ as in the play league."
   | _ => "Whole deals: bidding and card play. Δ as in the play league."
 
@@ -424,8 +426,13 @@ def byGameRatings (root : String) (lg : Json) : String :=
         | some r => ratingCell r
         | none => cell "–")
 
+/-- Where the numbers of a head-to-head table come from. -/
+def matchNote : String := "in their duplicate match"
+
+def duelNote : String := "in the games with both, as bidders for the same players or as players after the same auctions"
+
 /-- Mean difference of row minus column, from the pairs of the league. -/
-def headToHead (root : String) (lg : Json) : String := Id.run do
+def headToHead (root : String) (lg : Json) (note : String := matchNote) : String := Id.run do
   let names := (rankedOf lg).map (fun x => str (get x ["name"]))
   let pairs := arr (get lg ["pairs"])
   -- "equal" and "undecided" are the same from both sides
@@ -436,7 +443,7 @@ def headToHead (root : String) (lg : Json) : String := Id.run do
     match pairs.find? (fun p => str (get p ["a"]) == a && str (get p ["b"]) == b) with
     | some p => (num? (get p ["mean"])).map (·, fmt (get p ["mean"]), fmt (get p ["stderr"]) ++ open_ p)
     | none => (pairs.find? (fun p => str (get p ["a"]) == b && str (get p ["b"]) == a)).bind fun p =>
-      (num? (get p ["mean"])).map fun m => (-m, toString (rnd (-m)), fmt (get p ["stderr"]) ++ open_ p)
+      (num? (get p ["mean"])).map fun m => (-m, fmt (Lean.toJson (rnd (-m))), fmt (get p ["stderr"]) ++ open_ p)
   let rows := names.map fun a =>
     [cell (participantHtml root a)] ++ names.toList.map fun b =>
       if a == b then cell "<span class=\"muted\">·</span>" else
@@ -446,7 +453,7 @@ def headToHead (root : String) (lg : Json) : String := Id.run do
         cell s!"<span class=\"{cls}\">{esc ms}</span> <span class=\"muted\">± {esc se}</span>" (some m)
       | none => cell "–"
   return "<h3>Head to head</h3>\n<p class=\"muted\">Points per seat-game of the row minus the " ++
-    "column in their duplicate match, ± standard error. “Undecided”: the 95% interval contains 0; " ++
+    s!"column {note}, ± standard error. “Undecided”: the 95% interval contains 0; " ++
     "“equal”: it also lies within the margin of equal strength.</p>\n" ++
     table (["Row − column"] ++ names.toList) rows
 
@@ -552,6 +559,61 @@ def tournamentBlurb (root : String) (lg : Json) : String :=
   s!"much are not reliably different; see <a href=\"{root}methods.html#ratings\">Methods</a>.</p>\n"
 
 
+/-- The engines of a league (`play|suit`, ...) that have played less than half of its deals. -/
+def provisionalNote (run : Json) (l : String) : String :=
+  let names := (fields (get run ["tournament", "provisional"])).toArray.flatMap fun (k, v) =>
+    if k.startsWith (l ++ "|") then (arr v).map str else #[]
+  if names.isEmpty then "" else
+  s!"<p class=\"muted\">Provisional, still catching up on the deals of the others: {esc (", ".intercalate names.toList.eraseDups)}.</p>\n"
+
+/-- The ratings as declarer and defender, from every line-up of the play league. -/
+def rolesSection (root : String) (lg : Json) : String :=
+  let win := get lg ["roles", "ratings", "win"]
+  let points := get lg ["roles", "ratings", "points"]
+  let rows (m : Json) (extra : List String) : Array (List String) :=
+    (sortBy (arr (get m ["ratings"])) fun r => num? (get r ["overall", "rating"])).map fun r =>
+      cell (participantHtml root (str (get r ["name"]))) ::
+        (["overall", "declarer", "defender"] ++ extra).map fun k => ratingCell (get r [k])
+  if get lg ["roles"] == .null then "" else
+  "<h3 id=\"roles\">As declarer and as defender</h3>\n<p class=\"muted\">From every line-up of the seats, so that " ++
+  "everyone also defends next to other engines. Better than the house agent, with 95% intervals.</p>\n" ++
+  (if get points ["ratings"] == .null then "" else
+    "<p>Points per game (declarer minus a defender):</p>\n" ++
+    table ["Participant", "Overall", "Declarer", "Defender"] (rows points [])) ++
+  (if get win ["ratings"] == .null then "" else
+    "<p>Winning chance (logit; 0.1 is about 2 percentage points at 75%). The self-partner bonus is what two " ++
+    "copies gain as defenders beyond their strength next to others:</p>\n" ++
+    table ["Participant", "Overall", "Declarer", "Defender", "Self-partner bonus"] (rows win ["self_partner"]))
+
+/-- Bidding, card play and their interaction. -/
+def crossSection (root : String) (run lg : Json) (full : Bool := true) : String :=
+  if lg == .null then "" else
+  let head := s!"<section id=\"cross\"><h2>Bidding × card play</h2>\n<p class=\"muted\">{esc (leagueBlurb "cross")} " ++
+    s!"{esc (fmt (get lg ["deals"]))} deals. Bidders and players are ranked by their " ++
+    s!"<a href=\"{root}methods.html#ranking\">Copeland score and Nash average</a> from direct duels in the same games; " ++
+    s!"ratings are Seeger-Fabian points with 95% bootstrap intervals; see <a href=\"{root}methods.html#cross\">Methods</a>.</p>\n" ++ provisionalNote run "cross"
+  if get lg ["error"] != .null then head ++ s!"<p>{esc (str (get lg ["error"]))}.</p>\n</section>\n" else
+  let part (title k : String) : String :=
+    let p := get lg [k]
+    let rs := rankedOf p
+    let (lo, hi) := ciRange rs
+    s!"<h3 id=\"cross-{k}\">{title}</h3>\n" ++ rankingTable root p ++
+    "<p class=\"muted\">Rating: points per seat-game better than the house agent, on average over the field.</p>\n" ++
+    table ["Engine", "Rating", "95% interval", "", "± s.e.", "Deals"] (rs.map fun r =>
+      [cell (participantHtml root (str (get r ["name"]))), numCell (get r ["rating"]),
+       cell s!"[{esc (fmt (get r ["ci_low"]))}, {esc (fmt (get r ["ci_high"]))}]" (num? (get r ["ci_low"])),
+       forest r lo hi, numCell (get r ["stderr"]), numCell (get r ["deals"])]) ++
+    (if full then headToHead root p duelNote else "")
+  let grid (title note k : String) : String :=
+    let cells := arr (get lg [k])
+    s!"<h3>{title}</h3>\n<p class=\"muted\">{note}</p>\n" ++
+    table ("Bids ↓ plays →" :: (arr (get lg ["players"])).toList.map str) ((arr (get lg ["bidders"])).map fun b =>
+      cell (participantHtml root (str b)) :: (arr (get lg ["players"])).toList.map fun p =>
+        ratingCell ((cells.find? fun c => get c ["bidder"] == b && get c ["player"] == p).getD .null))
+  head ++ part "Bidding" "bidding" ++ part "Card play" "play" ++
+    grid "Interaction" "What a bidder and a player gain together beyond both strengths; 0 if they only add up." "interaction" ++
+    grid "Together" "The whole strength of every bidder with every player." "values" ++ "</section>\n"
+
 def openSection (root : String) (run : Json) : String := Id.run do
   let subs := sortBy (inLeague run "open") fun s => openRate (get s ["leagues", "open", "summary"])
   if subs.isEmpty then return ""
@@ -568,7 +630,8 @@ def openSection (root : String) (run : Json) : String := Id.run do
     "<h3>By game type</h3>\n" ++ table (["Submission"] ++ keys.toList) byGame ++ "</section>\n"
 
 def matchSection (root l title : String) (run : Json) : String := Id.run do
-  let subs := sortBy (inLeague run l) fun s => num? (get s ["leagues", l, "diff", "mean"])
+  let subs := sortBy ((inLeague run l).filter fun s => get s ["leagues", l, "diff"] != .null)
+    fun s => num? (get s ["leagues", l, "diff", "mean"])
   if subs.isEmpty then return ""
   let keys := gameKeys subs l
   let decided (m : Json) (a b : String) : String :=
@@ -623,7 +686,10 @@ def runSummary (run : Json) (file : String) (root : String) : String :=
   s!"<p class=\"muted\">Run of {esc (str (get run ["date"]))} " ++
   s!"(<a href=\"{root}data/runs/{esc file}\">JSON</a>): seed {esc (fmt (get cfg ["seed"]))}, " ++
   s!"{esc (fmt (get cfg ["positions"]))} open positions per game type, " ++
-  (if get run ["tournament"] != .null then
+  (if get run ["store"] != .null then
+    s!"{esc (fmt (get run ["store", "games"]))} games so far ({", ".intercalate ((fields (get cfg ["deals_by_league"])).map fun (l, n) =>
+      s!"{esc (fmt n)} deals{if l == "play" then " per game type" else ""} in the {esc l} league")}), "
+  else if get run ["tournament"] != .null then
     s!"a tournament of every pair ({String.join ((fields (get cfg ["deals_by_league"])).map fun (l, n) =>
       s!"{esc (fmt n)} deals{if l == "play" then " per game type" else ""} in the {esc l} league, ")}" ++
       s!"{esc (fmt (get cfg ["shards"]))} shards), "
@@ -643,8 +709,10 @@ def indexPage (repoUrl : String) (runs : Array Run) : String :=
       openSection "" run ++
       String.join ((leagueTitles.drop 1).map fun (l, t) =>
         let lg := tournamentLeague run l
+        if l == "cross" then crossSection "" run lg (full := false) ++
+          (if lg == .null then "" else "<p><a href=\"leagues/cross.html\">Head to head</a></p>\n") else
         if lg == .null then matchSection "" l t run else
-        s!"<section id=\"{l}\"><h2>{esc t}</h2>\n" ++ rankingBlurb "" lg ++ rankingTable "" lg ++ tournamentBlurb "" lg ++ ratingsTable "" run lg ++
+        s!"<section id=\"{l}\"><h2>{esc t}</h2>\n" ++ rankingBlurb "" lg ++ rankingTable "" lg ++ tournamentBlurb "" lg ++ provisionalNote run l ++ ratingsTable "" run lg ++
         s!"<p><a href=\"leagues/{l}.html\">Ratings by game type, head to head and history</a></p>\n" ++
         "</section>\n" ++ matchSection "" l s!"{t}: against the house agent" run) ++
       "<section id=\"submissions\"><h2>Submissions</h2>\n" ++ submissionsTable "" repoUrl run ++ "</section>\n")
@@ -693,7 +761,7 @@ def submissionPage (repoUrl : String) (runs : Array Run) (name : String) : Strin
   let errHtml := if err.isEmpty then "" else s!"<p class=\"neg\">Did not run: {esc err}</p>\n"
   let latest := String.join (leagueTitles.map fun (l, t) =>
     let m := get s ["leagues", l]
-    if m == .null then "" else
+    if m == .null || l == "cross" then "" else
     let rows : Array (List String) := if l == "open" then
         (#[("all", get m ["summary"])] ++ (fields (get m ["by_game"])).toArray).map fun (k, v) =>
           [cell (esc k), openCell v, numCell (get v ["time", "median_ms"]), numCell (get v ["time", "p95_ms"])]
@@ -716,6 +784,20 @@ def submissionPage (repoUrl : String) (runs : Array Run) (name : String) : Strin
       leagues.map (fun (l, _) => leagueCell r.json s l) ++
       [(match memMb s with | some m => cell (toString m.toUInt64) (some m) | none => cell "–"),
        if (str (get s ["error"])).isEmpty then numCell (get s ["failures"]) else cell "did not run"])
+  let crossRated := Id.run do
+    let lg := tournamentLeague last.json "cross"
+    let of (k : String) := (arr (get lg [k, "ratings"])).find? fun x => str (get x ["name"]) == name
+    let own := (arr (get lg ["interaction"])).find? fun x => str (get x ["bidder"]) == name && str (get x ["player"]) == name
+    let place (k : String) : String :=
+      match (rankingOf (get lg [k])).find? fun x => str (get x ["name"]) == name with
+      | some p => numCell (get p ["rank"]) ++ numCell (get p ["copeland"]) ++ numCell (get p ["nash", "score"])
+      | none => cell "–" ++ cell "–" ++ cell "–"
+    let rows := [("Bidding", "bidding", of "bidding"), ("Card play", "play", of "play"),
+        ("Interaction of the two", "", own)].filterMap fun (t, k, r) =>
+      r.map fun r => [cell t, place k, ratingCell r, numCell (get r ["stderr"])]
+    if rows.isEmpty then return ""
+    return "<h3>Bidding × card play</h3>\n" ++ table ["Part", "Rank", "Copeland", "Nash average", "Rating [95% interval]", "± s.e."] rows.toArray ++
+      "<p><a href=\"../leagues/cross.html\">All engines</a></p>\n"
   let rated := String.join ((leagueTitles.drop 1).map fun (l, t) =>
     match (arr (get (tournamentLeague last.json l) ["ratings"])).find? (fun x => str (get x ["name"]) == name) with
     | none => ""
@@ -727,7 +809,7 @@ def submissionPage (repoUrl : String) (runs : Array Run) (name : String) : Strin
           byGame.toArray.map fun (g, x) => [cell (esc g), ratingCell x, numCell (get x ["stderr"]), numCell (get x ["deals"])]) ++
       s!"<p><a href=\"../leagues/{l}.html\">All ratings of the {esc t.toLower}</a></p>\n")
   return page "../" name (info ++ errHtml ++ s!"<h2>Latest results</h2>\n{runSummary last.json last.file "../"}" ++
-    rated ++ latest ++ "<h2>History</h2>\n" ++ history)
+    rated ++ crossRated ++ latest ++ "<h2>History</h2>\n" ++ history)
 
 /-! ## Runs and methods -/
 
@@ -749,16 +831,17 @@ def leaguePage (runs : Array Run) (l : String) : String :=
   match (runs.filter fun r => tournamentLeague r.json l != .null).back? with
   | none =>
     let body := match runs.back? with
-      | some r => s!"<p>No tournament yet.</p>\n" ++ matchSection "../" l title r.json
+      | some r => if l == "cross" then "<p>No results yet.</p>\n" else s!"<p>No tournament yet.</p>\n" ++ matchSection "../" l title r.json
       | none => "<p>No results yet.</p>\n"
     page "../" title body
   | some r =>
     let lg := tournamentLeague r.json l
+    if l == "cross" then page "../" title (runSummary r.json r.file "../" ++ crossSection "../" r.json lg) else
     page "../" title (runSummary r.json r.file "../" ++ s!"<p class=\"muted\">{esc (leagueBlurb l)}</p>\n" ++
       (if (rankingOf lg).isEmpty then "" else
         "<h2 id=\"ranking\">Ranking</h2>\n" ++ rankingBlurb "../" lg ++ rankingTable "../" lg) ++
-      "<h2 id=\"ratings\">Ratings</h2>\n" ++ tournamentBlurb "../" lg ++ ratingsTable "../" r.json lg ++
-      byGameRatings "../" lg ++ headToHead "../" lg ++
+      "<h2 id=\"ratings\">Ratings</h2>\n" ++ tournamentBlurb "../" lg ++ provisionalNote r.json l ++ ratingsTable "../" r.json lg ++
+      byGameRatings "../" lg ++ rolesSection "../" lg ++ headToHead "../" lg ++
       "<h2 id=\"history\">History</h2>\n" ++ historyChart runs l ++ historyTable "../" runs l ++
       matchSection "../" l "Against the house agent" r.json)
 
@@ -787,7 +870,8 @@ def generate (repoUrl : String) (runs : Array Run) (methods : String) : Array (S
   #[("index.html", indexPage repoUrl runs), ("runs.html", runsPage runs),
     ("methods.html", methodsPage methods), ("style.css", css), ("sort.js", sortJs),
     ("data/runs.json", (Json.arr (runs.map (Json.str ·.file))).compress ++ "\n")] ++
-  #["play", "bidding", "full"].map (fun l => (s!"leagues/{l}.html", leaguePage runs l)) ++
+  -- the bidding league has ended; its page shows its last results
+  #["play", "cross", "full", "bidding"].map (fun l => (s!"leagues/{l}.html", leaguePage runs l)) ++
   names.map fun n => (s!"submissions/{n}.html", submissionPage repoUrl runs n)
 
 end Skat.League.Site

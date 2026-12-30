@@ -191,7 +191,8 @@ sees it:
 {"type": "event", "table": "3f9a0c4e1b7d2a65", "seat": 2, "event": "played", "player": 0, "card": "SA"}
 ```
 
-`end` closes the table. `result` is `null` if the deal was passed in, else
+`end` closes the table. `result` is `null` if the deal was passed in, or if the seat only bid
+and another engine plays its cards (the table then ends after `declared` or before it), else
 
 ```json
 {"type": "end", "table": "3f9a0c4e1b7d2a65", "seat": 2,
@@ -292,7 +293,7 @@ deterministic for a seed.
 
 - Open and play leagues: the submission only gets positions and games of
   types it supports.
-- Bidding and full leagues: the submission must only **declare** game types
+- Bidding, cross and full leagues: the submission must only **declare** game types
   it supports (other declarations are invalid and replaced by the house
   agent's). When another player declares a game type the submission does not
   support, the house agent plays the submission's cards in that game (counted
@@ -304,12 +305,14 @@ deterministic for a seed.
 | --- | --- | --- | --- |
 | open | `solve` | positions of set-up games after 0, 3 and 6 random tricks | correctness (every answer is checked against `Skat.Solver`), then time per position |
 | play | `play` | the harness fixes declarer and contract: the seat whose hand fits a game of the pattern best declares it, puts the skat away by rules of thumb, bid 18 | Seeger-Fabian points against the house agent |
-| bidding | `bidding` | full deals with auction; the house agent plays the cards | Seeger-Fabian points against the house agent |
+| cross | `bidding` or `play` (all game types) | full deals in which one engine bids, takes the skat and declares for a seat and another one plays its cards; each only gets the requests of its part, and the player sees the events of the auction | Seeger-Fabian points, split into bidding, card play and their interaction |
+| bidding | `bidding` | (not on the leaderboard) full deals with auction; the house agent plays the cards | Seeger-Fabian points against the house agent |
 | full | `bidding`, `play` | full deals | Seeger-Fabian points against the house agent |
 
-The match leagues are duplicate matches: every deal is played six times, with
-the submission in each seat against two house agents and with the house agent
-in each seat against two copies of the submission, so card luck cancels.
+The matches are duplicate matches: every deal is played six times, with the
+submission in each seat against two copies of another engine (`skat-league run`:
+the house agent) and the other way round, so card luck cancels. On the
+leaderboard the leagues play and cross also have line-ups of three different engines.
 Every seat of every game is a fresh process, so no process sees a second hand
 of the deal or meets the deal again. The
 result is the difference in points per seat-game (with its standard error),
