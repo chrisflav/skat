@@ -70,6 +70,7 @@ jobs:
       growth: ${{ steps.plan.outputs.growth }}
       publish: ${{ steps.plan.outputs.publish }}
       settled: ${{ steps.plan.outputs.settled }}
+      games_sha256: ${{ steps.pack.outputs.sha256 }}
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -121,9 +122,15 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # every shard and the site work with the same games
+      # Every shard and the site work with the same games. The league jobs run
+      # submissions, and a job could replace an artifact of its run, so the hash
+      # goes to the other jobs as an output, which no other job can change: a
+      # shard can add games of its own, but not alter the past ones.
       - name: Pack the games
-        run: tar -czf games.tar.gz games
+        id: pack
+        run: |
+          tar -czf games.tar.gz games
+          echo "sha256=$(sha256sum games.tar.gz | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -138,7 +145,8 @@ jobs:
     # below the 6 hours a job may take
     timeout-minutes: 355
     strategy:
-      # what a failed shard would have played stays in the queue
+      # the next nightly run plays what a failed shard did not, unless the
+      # results are precise enough without it (Skat/League/Queue.lean)
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -157,6 +165,11 @@ jobs:
         with:
           name: games
           path: ${{ runner.temp }}/games
+
+      - name: The games are those of the plan
+        env:
+          SHA256: ${{ needs.plan.outputs.games_sha256 }}
+        run: echo "$SHA256  $RUNNER_TEMP/games/games.tar.gz" | sha256sum --check --strict -
 
       # Every shard builds and starts every submission (what they can play is
       # known from their handshakes) and plays its part of the queue.
@@ -213,6 +226,11 @@ jobs:
         with:
           name: games
           path: ${{ runner.temp }}/games
+
+      - name: The games are those of the plan
+        env:
+          SHA256: ${{ needs.plan.outputs.games_sha256 }}
+        run: echo "$SHA256  $RUNNER_TEMP/games/games.tar.gz" | sha256sum --check --strict -
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
