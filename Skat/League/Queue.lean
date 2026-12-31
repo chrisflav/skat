@@ -18,12 +18,18 @@ the most useful first, until its time is up.
 * `full`: whole deals, every pair of engines in all six seatings. The same
   process bids and plays, as in a real game.
 
-**Line-ups.** All `n³` of them are too many for many engines. With *thinning*
-`m` only those with `a + b + c + deal ≡ 0 (mod m)` are played (`a`, `b`, `c`:
-the engines' positions). For `m = n` that is a Latin square: every engine is
-equally often in every seat and meets every other one equally often in every
-pair of seats, and `n` deals together have all line-ups. The play league always
-has the line-ups of at most two engines, which its pair ratings need.
+**Line-ups.** All `n³` of them are too many for many engines, so every deal has
+one part in `thin` of them (`lineups`). Whether a line-up is played on a deal
+depends on its engines and the number of the deal only, never on who else takes
+part: engines can join, leave or change places in the registry, and the store
+still ends up with the same games as if all had been there from the start. The
+six orders of a line-up are played on the same deal, so on every deal each of
+its engines is equally often in every seat; and any `thin` deals in a row have
+every line-up exactly once, so every two engines meet equally often. The play
+league always has the line-ups of at most two engines, which its pair ratings
+need. In `cross` the bidders take turns with the deal and the players with every
+`thin`-th deal, so that `thin²` deals have every line-up of bidders with every
+line-up of players.
 
 **New engines.** A deal remembers which engines are done with it. A new engine
 (or version) plays the line-ups it is part of on deals the others have
@@ -35,7 +41,13 @@ everyone, until the results are precise enough (`Skat.League.Rate.settled`) or `
 reached; then the late engines get the rest of the old deals. Within a step the leagues advance together, `cross` and `full` twice
 as fast as a game type of `play`. A submission that already caught up with
 another version within `restDays` only gets the first deals until then, so
-that frequent updates do not use up the time of the others.
+that frequent updates do not use up the time of the others. Only playing old
+deals of the others counts as catching up (`caughtUp`), not taking part in new
+ones: the first update of an engine that was there all along catches up at once.
+
+**Deals that a failed shard did not play** are new deals again for the next run
+that plays new ones. Once a league is settled they are not needed, and are left
+out; only the first deals are always filled in.
 -/
 
 namespace Skat.League.Queue
@@ -65,8 +77,10 @@ structure Settings where
   /-- Leagues and game types that get no new deals (`Group.key`), as their results are precise. -/
   settled : Array String := #[]
   restDays : Nat := 28
-  /-- Every line-up of players in `cross` instead of a Latin square. -/
-  allLineups : Bool := false
+  /-- One part in `thin` of the line-ups is played on a deal; 1: all of them. What a deal of the store
+  has follows from it (`DealGames.covers`), so a store must be filled with the same number throughout:
+  raise `Store.harnessVersion` when the default changes. -/
+  thin : Nat := 4
 deriving Inhabited
 
 /-- How fast a league advances. -/
@@ -112,28 +126,30 @@ def groups (s : Settings) (ms : Array Member) : Array Group :=
 
 /-! ## Line-ups -/
 
-/-- The line-ups of `ids` with `a + b + c + deal ≡ 0 (mod m)`, and those that satisfy `keep`. -/
-def lineups (ids : Array String) (m deal : Nat) (keep : Lineup → Bool := fun _ => false) : Array Lineup :=
+/-- When it is a line-up's turn: a hash of its engines, the same for all their orders. The upper bits,
+because the lowest ones of `fnv` are little more than a parity. -/
+def turnOf (l : Lineup) : Nat := (fnv (" ".intercalate (l.qsort (· < ·)).toList) >>> 32).toNat
+
+/-- The line-ups of `ids` whose turn it is in round `round`, one part in `thin`, and those that satisfy `keep`. -/
+def lineups (ids : Array String) (thin round : Nat) (keep : Lineup → Bool := fun _ => false) : Array Lineup :=
   let n := ids.size
   (Array.range (n * n * n)).filterMap fun k =>
-    let (a, b, c) := (k / (n * n), k / n % n, k % n)
-    let l := #[ids[a]!, ids[b]!, ids[c]!]
-    if (a + b + c + deal) % max 1 m == 0 || keep l then some l else none
+    let l := #[ids[k / (n * n)]!, ids[k / n % n]!, ids[k % n]!]
+    if thin ≤ 1 || keep l || (turnOf l + round) % thin == 0 then some l else none
 
 /-- The number of different engines. -/
 def distinct (l : Lineup) : Nat := l.toList.eraseDups.length
 
 /-- The line-ups of players of a group on a deal. -/
 def Group.playLineups (s : Settings) (g : Group) (deal : Nat) : Array Lineup :=
-  let n := g.players.size
   match g.league with
-  | "play" => lineups g.players (if n ≤ 7 then 1 else n) deal (distinct · ≤ 2)
-  | "cross" => lineups g.players (if s.allLineups then 1 else n) deal
+  | "play" => lineups g.players s.thin deal (distinct · ≤ 2)
+  | "cross" => lineups g.players s.thin (deal / max 1 s.thin)
   | _ => (lineups g.players 1 deal).filter (distinct · == 2)
 
 /-- The line-ups of bidders (`cross`). -/
-def Group.bidLineups (g : Group) (deal : Nat) : Array Lineup :=
-  lineups g.bidders (if g.bidders.size ≤ 4 then 1 else g.bidders.size) deal
+def Group.bidLineups (s : Settings) (g : Group) (deal : Nat) : Array Lineup :=
+  lineups g.bidders s.thin deal
 
 /-! ## The queue -/
 
@@ -158,21 +174,34 @@ def dayOf (date : String) : Option Nat := do
   let (y, m) := if m ≤ 2 then (y - 1, m + 9) else (y, m - 3)
   some (365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1)
 
-/-- The engines that have to wait: another version of the submission caught up (played beyond the
-first deals) less than `restDays` before `today`. -/
+/-- The engines that played beyond the first deals. -/
+def beyondFirst (s : Settings) (files : Array File) : Std.HashSet String :=
+  Std.HashSet.ofArray <| files.flatMap fun f => f.deals.flatMap fun d =>
+    if d.deal < s.first * weight d.league then #[] else d.players ++ d.bidders
+
+/-- The engines that catch up in a run which plays `deals` (for `Header.caughtUp`): they are new, that is
+not beyond the first deals of the store yet, and play deals after those that the store has without them. New deals
+do not count, and neither does an engine that only missed a run. -/
+def caughtUp (s : Settings) (files : Array File) (idx : Index) (deals : Array DealGames) : Array String :=
+  let old := beyondFirst s files
+  let late := deals.flatMap fun d =>
+    if d.deal < s.first * weight d.league then #[] else match idx[d.key]? with
+      | some e => (d.players ++ d.bidders).filter fun x => !old.contains x && !e.players.contains x && !e.bidders.contains x
+      | none => #[]
+  (Std.HashSet.ofArray late).toArray.qsort (· < ·)
+
+/-- The engines that have to wait: another version of the submission caught up (`Header.caughtUp`)
+less than `restDays` before `today`. -/
 def resting (s : Settings) (files : Array File) (ms : Array Member) (today : String) : Array String :=
   let recent := files.filter fun f => match dayOf f.header.date, dayOf today with
     | some a, some b => a + s.restDays > b
     | _, _ => false
-  let beyond := recent.flatMap fun f => f.deals.flatMap fun d =>
-    if d.deal < s.first * weight d.league then #[] else d.players ++ d.bidders
-  let caughtUp : Std.HashSet String := Std.HashSet.ofArray beyond
+  let late : Std.HashSet String := Std.HashSet.ofArray (recent.flatMap (·.header.caughtUp))
   let known : Array Engine := recent.flatMap (·.header.engines)
   -- a version that played beyond the first deals before is not new
-  let old : Std.HashSet String := Std.HashSet.ofArray <| files.flatMap fun f => f.deals.flatMap fun d =>
-    if d.deal < s.first * weight d.league then #[] else d.players ++ d.bidders
+  let old := beyondFirst s files
   (ms.filter fun m => m.hello.isSome && !old.contains m.id &&
-    known.any fun e => e.name == m.engine.name && e.version != m.engine.version && caughtUp.contains e.id).map (·.id)
+    known.any fun e => e.name == m.engine.name && e.version != m.engine.version && late.contains e.id).map (·.id)
 
 /-- Everything there is to play, in order. -/
 def items (s : Settings) (ms : Array Member) (idx : Index) (rest : Array String := #[]) : Array Item := Id.run do
@@ -197,8 +226,13 @@ def items (s : Settings) (ms : Array Member) (idx : Index) (rest : Array String 
           if deal < s.catchUp * w then out := out.push { group := awake, deal, step := 1, rank := deal / w }
           else if s.growth > 0 then out := out.push { group := awake, deal, step := 3, rank := deal / w }
       | none =>
-        if news < growth * w && deal < s.target * w then
-          out := out.push { group := g, deal, step := 2, rank := news / w }
+        if deal < s.first * w && stored > 0 then
+          out := out.push { group := g, deal, step := 0, rank := deal / w }
+        else if news < growth * w && deal < s.target * w then
+          -- a resting engine has the first deals only
+          let who := if deal < s.first * w then g else awake
+          if who.players.size ≥ 2 || who.bidders.size ≥ 2 then
+            out := out.push { group := who, deal, step := 2, rank := news / w }
           news := news + 1
       deal := deal + 1
   -- a stable order: step, rank, then as listed
@@ -251,7 +285,7 @@ def Item.play (s : Settings) (i : Item) (old : Option DealGames) (mk : Factory) 
       out := { out with games := out.games.push { bidding := k, players := l, cards } }
   | _ =>
     -- the auctions of bidders that did not meet yet
-    for l in g.bidLineups i.deal do
+    for l in g.bidLineups s i.deal do
       if played l #[] then continue
       let agents ← seatsOf mk l true false seed
       let (_, b, _) ← recordBidding agents deal

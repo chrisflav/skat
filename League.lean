@@ -162,7 +162,7 @@ queue, fill and rate (see Skat/League/Queue.lean; leagues open, play, cross, ful
                      or 10% of the difference (queue; default 1)
   --settled LIST     leagues and game types without new deals, as queue reports them (fill), e.g. play|suit
   --rest-days N      a submission catches up with a new version at most every N days (default 28)
-  --all-lineups      every line-up of players in the cross league, not a balanced part of them
+  --all-lineups      every line-up on every deal, not one part in 4 (for a store filled this way from the start)
   --max-shards N     shards to play a new deal in (queue; default 32)
 
 crossplay (also --games, --seed, --parallel, --boot, --json, --markdown):
@@ -208,7 +208,7 @@ def parseOptions : List String → Options → Except String Options
   | "--quiet" :: rest, o => parseOptions rest { o with cfg.limits.stderr := false }
   | "--no-open" :: rest, o => parseOptions rest { o with noOpen := true }
   | "--game-records" :: rest, o => parseOptions rest { o with gameRecords := true }
-  | "--all-lineups" :: rest, o => parseOptions rest { o with queue.allLineups := true }
+  | "--all-lineups" :: rest, o => parseOptions rest { o with queue.thin := 1 }
   | flag :: value :: rest, o => do
     let num : Except String Nat := match value.toNat? with
       | some n => .ok n
@@ -304,10 +304,15 @@ structure Target where
   error : Option String := none
   /-- The name of the registry entry; `none` for `--path`. -/
   registryName : Option String := none
-  /-- The pinned commit, or the git tree of a directory (`treeOf`). -/
+  /-- The pinned commit, or for a directory the git trees of its files (`treeOf`). -/
   version : String := ""
 
-/-- The version of a directory: its git tree, marked if it has changes that are not committed. -/
+/--
+The version of a directory: its git tree, marked if tracked files have changes that are not committed. If the
+manifest names `code` outside of the directory (the reference solver is mostly `Skat/Solver.lean`), a hash
+of these files is part of it. The `context` is not: it can be the whole repository, and then every commit would
+be a new version.
+-/
 def treeOf (dir : System.FilePath) : IO String := do
   let git (args : Array String) : IO (Option String) := do
     try
@@ -315,8 +320,13 @@ def treeOf (dir : System.FilePath) : IO String := do
       return if out.exitCode == 0 then some out.stdout.trimAscii.toString else none
     catch _ => return none
   let some tree ← git #["rev-parse", "HEAD:./"] | return "local"
-  let changed := (← git #["status", "--porcelain", "."]).any (· != "")
-  return if changed then tree ++ "-changed" else tree
+  let code ← try pure (← loadManifest dir).code catch _ => pure #[]
+  let outside := code.filter fun c => (c.splitOn "/").contains ".."
+  let objects ← outside.mapM fun c => return (← git #["rev-parse", s!"HEAD:./{c}"]).getD "missing"
+  let version := if outside.isEmpty then tree else
+    s!"{tree}-{Store.toText (Tournament.fnv (" ".intercalate objects.toList)).toNat}"
+  let changed := (← git (#["status", "--porcelain", "--untracked-files=no", "--", "."] ++ outside)).any (· != "")
+  return if changed then version ++ "-changed" else version
 
 /--
 The manifest of a target. For a registry entry its name must be the entry's,
@@ -863,6 +873,9 @@ def fillCmd (o : Options) : IO UInt32 := do
     ((started.findSome? fun (t, st, _) => if st.any (nameOf · == name) then some t.version else none)).getD ""
   let ms : Array Queue.Member := #[{ engine := Store.house }] ++
     entrants.map fun e => { engine := { name := e.name, version := versionOf e.name }, hello := some e.hello }
+  -- before hours of play, not when the file is written
+  if ms.size > Store.maxEngines then
+    throw (IO.userError s!"fill: {ms.size} engines, but a file of the store holds at most {Store.maxEngines}")
   let idx := Store.index files
   let todo := Queue.shard (Queue.items s ms idx (Queue.resting s files ms (← utcNow))) shard shards
   IO.eprintln s!"== shard {shard} of {shards}: {(todo.filter (·.step != 2)).size} deals missing, {(todo.filter (·.step == 2)).size} new"
@@ -875,6 +888,7 @@ def fillCmd (o : Options) : IO UInt32 := do
   let write (subs : Array Json) (deals : Array Store.DealGames) : IO Unit := do
     let file : Store.File :=
       { header := { seed := s.seed, date := ← utcNow, commit := ← commitOf o, engines := ms.map (·.engine), submissions := subs
+                    caughtUp := Queue.caughtUp s files idx deals
                     config := Json.mkObj [("positions", Lean.toJson o.cfg.positions),
                       ("timeout_ms", Lean.toJson o.cfg.limits.requestMs),
                       ("hello_timeout_ms", Lean.toJson o.cfg.limits.helloMs), ("sandbox", sandboxJson o)] }
@@ -892,12 +906,12 @@ def fillCmd (o : Options) : IO UInt32 := do
     set (ds.push d, if due then now else last)
     if due then write early (ds.push d)
   try
-    -- the open league once per version, with the process of the handshake
+    -- the open league once per version and number of positions, with the process of the handshake
     for (t, st, err) in started do
       let (some st, none) := (st, err) | continue
       let .ok hello := st.hello | continue
       let name := nameOf st
-      let known := files.any fun f => f.header.submissions.any fun x =>
+      let known := files.any fun f => get f.header.config ["positions"] == Lean.toJson o.cfg.positions && f.header.submissions.any fun x =>
         get x ["name"] == Json.str name && get x ["version"] == Json.str t.version && get x ["open"] != .null
       if o.cfg.leagues.contains "open" && capableOf hello "open" && !known && (Tournament.fnv name).toNat % shards == shard then
         IO.eprintln s!"  open league: {name}"
@@ -936,6 +950,8 @@ def rateCmd (o : Options) : IO UInt32 := do
   let s := o.queueSettings
   let files ← Store.load o.store s.seed
   let res ← Rate.results s files (← enginesOf o) o.boot (← utcNow) (← commitOf o)
+  let twice := Tournament.natOf (get res ["store", "duplicates"])
+  if twice > 0 then IO.eprintln s!"== warning: {twice} games are in the store twice, the first ones count"
   if let some f := o.json then IO.FS.writeFile f (res.pretty ++ "\n")
   let md := storeMarkdown res
   if let some f := o.markdown then IO.FS.writeFile f md

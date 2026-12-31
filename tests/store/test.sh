@@ -10,7 +10,8 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/games"
 python="--path examples/random-python"
 both="$python --path examples/house"
-small="--games suit --first 1 --leagues play,full,cross --store $tmp/games"
+# every line-up: two engines on two deals are too few for one part of them
+small="--games suit --first 1 --all-lineups --leagues play,full,cross --store $tmp/games"
 
 expect() { # NAME JQ-CONDITION FILE
   if jq -e "$2" "$3" > /dev/null; then echo "ok: $1"; else echo "FAILED: $1"; jq . "$3"; exit 1; fi

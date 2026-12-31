@@ -10,9 +10,10 @@ directory of files, one per shard of a run, that are only ever added.
 **A file** has one JSON object per line. The first line is the header
 (`Header`): format, harness version, seed, date, commit, the engines of the
 file (name and version) and what the run found out about every submission
-(code size, times, invalid answers, the open league). Every other line holds
+(code size, times, invalid answers, the open league), and the engines that caught
+up with the others in it. Every other line holds
 games of one deal (`DealGames`). An engine is written as one character, its
-position in the header.
+position in the header, so a file has at most 64 engines (`maxEngines`).
 
 **A game** is its cards and nothing else: the deal follows from the seed and
 the number of the deal, and whose turn it is, the tricks, the points and the
@@ -47,6 +48,10 @@ def formatVersion : Nat := 1
 
 def digits64 : Array Char :=
   "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_".toList.toArray
+
+/-- Engines in a file, the house agent included: one digit each. For more the format needs two digits
+per engine (and a new `formatVersion`). -/
+def maxEngines : Nat := digits64.size
 
 def digitOf (c : Char) : Option Nat := digits64.findIdx? (· == c)
 
@@ -214,6 +219,8 @@ structure Header where
   date : String := ""
   commit : String := ""
   engines : Array Engine := #[]
+  /-- The engines (`Engine.id`) that caught up with the others in this run (`Queue.caughtUp`). -/
+  caughtUp : Array String := #[]
   /-- What the run found out about the submissions, in the shape of a shard's `submissions`. -/
   submissions : Array Json := #[]
   /-- Settings of the run (sandbox, time limits). -/
@@ -245,7 +252,7 @@ def biddingOf (j : Json) : Except String Bidding := do
 def dealJson (engines : Array Engine) (d : DealGames) : Except String Json := do
   let code (id : String) : Except String String := do
     let some i := engines.findIdx? (·.id == id) | throw s!"engine {id} is not in the header"
-    let some c := digits64[i]? | throw "too many engines in a file"
+    let some c := digits64[i]? | throw s!"more than {maxEngines} engines in a file"
     return c.toString
   let codes (ids : Array String) : Except String String := return String.join (← ids.mapM code).toList
   let games ← d.games.mapM fun g => return (g.bidding, (← codes g.players) ++ g.cards)
@@ -298,7 +305,7 @@ def File.text (f : File) : Except String String := do
   let head := Json.mkObj [("format", Lean.toJson formatVersion), ("harness", Lean.toJson h.harness),
     ("seed", Lean.toJson h.seed), ("date", Json.str h.date), ("commit", Json.str h.commit),
     ("engines", Json.arr (h.engines.map fun e => Json.arr #[Json.str e.name, Json.str e.version])),
-    ("submissions", Json.arr h.submissions), ("config", h.config)]
+    ("caught_up", Lean.toJson h.caughtUp), ("submissions", Json.arr h.submissions), ("config", h.config)]
   let lines ← f.deals.mapM fun d => return (← dealJson h.engines d).compress
   return "\n".intercalate (head.compress :: lines.toList) ++ "\n"
 
@@ -312,6 +319,7 @@ def File.parse (text : String) (seed : Nat) : Except String File := do
     ({ name := strOf (xs[0]?.getD .null), version := strOf (xs[1]?.getD .null) } : Engine)
   let header : Header := { harness := natOf (get j ["harness"]), seed := natOf (get j ["seed"])
                            date := strOf (get j ["date"]), commit := strOf (get j ["commit"]), engines
+                           caughtUp := (arrOf (get j ["caught_up"])).map strOf
                            submissions := arrOf (get j ["submissions"]), config := get j ["config"] }
   if header.harness != harnessVersion || header.seed != seed then return { header, deals := #[] }
   let deals ← rest.mapM fun l => do dealOf engines (← Json.parse l)
@@ -391,14 +399,38 @@ def DealGames.merge (d e : DealGames) : DealGames := Id.run do
                   auctions := d.auctions ++ e.auctions.map fun (l, k) => (l, at_ k)
                   games := d.games ++ e.games.map fun g => { g with bidding := at_ g.bidding } }
 
+/-- Every game and every auction once, the first one counts. The queue plays nothing twice, but two runs that
+started from the same store (an old copy of the site) would. A game is the same if its players are, in `cross`
+after the same auction. -/
+def DealGames.unique (d : DealGames) : DealGames := Id.run do
+  let mut seen : Std.HashSet (Nat × Lineup) := {}
+  let mut games := #[]
+  for g in d.games do
+    let k := (if d.league == "cross" then g.bidding else 0, g.players)
+    if !seen.contains k then
+      seen := seen.insert k
+      games := games.push g
+  let mut bid : Std.HashSet Lineup := {}
+  let mut auctions := #[]
+  for (l, k) in d.auctions do
+    if !bid.contains l then
+      bid := bid.insert l
+      auctions := auctions.push (l, k)
+  return { d with games, auctions }
+
 /-- The deals of the store by `DealGames.key`. -/
 abbrev Index := Std.HashMap String DealGames
 
 def index (files : Array File) : Index :=
-  files.foldl (init := {}) fun m f => f.deals.foldl (init := m) fun m d =>
+  let all : Index := files.foldl (init := {}) fun m f => f.deals.foldl (init := m) fun m d =>
     m.alter d.key fun
       | some old => some (old.merge d)
       | none => some d
+  all.fold (init := {}) fun m k d => m.insert k d.unique
+
+/-- The games of the files that `index` drops because the store has them already. -/
+def duplicates (files : Array File) (idx : Index) : Nat :=
+  files.foldl (fun n f => f.deals.foldl (fun n d => n + d.games.size) n) 0 - idx.fold (fun n _ d => n + d.games.size) 0
 
 /-- What the store knows about an engine: the entry of a submission in the latest header where it
 ran. A version that failed to build or start in one shard still ran in the others, so an entry with an

@@ -59,7 +59,7 @@ def recordOf (deal : Nat) (a : String) (r : Result) : GameRecord :=
              overbid := res.overbid, cardPoints := res.declarerPoints }
   | _, _, _ => g
 
-/-- The duplicate match of `a` against `b` on a deal; `none` unless all six games are there. -/
+/-- The duplicate match of `a` against `b` on a deal; `none` unless all six games are there (none is there twice, `DealGames.unique`). -/
 def matchOf (deal : Nat) (rs : Array Result) (a b : String) : Option DealOut := Id.run do
   let six := rs.filter fun r => r.players.all (fun x => x == a || x == b) && r.players.contains a && r.players.contains b
   if six.size != 6 then return none
@@ -149,23 +149,41 @@ def diffsOf (s : Queue.Settings) (g : Group) (d : DealGames) (rs : Array Result)
   return (Array.range g.players.size).flatMap fun i => (Array.range i).map fun j =>
     ((matchOf d.deal rs g.players[i]! g.players[j]!).map (·.diff)).getD Rating.notPlayed
 
+/-- Number, sum and sum of squares of the differences of every pair of a group over the deals of the store. -/
+def pairSums (s : Queue.Settings) (g : Group) (idx : Index) (ids : Std.HashSet String) : IO (Array (Float × Float × Float)) := do
+  let mine := idx.fold (init := #[]) fun xs _ d => if d.league == g.league && d.stratum == g.stratum then xs.push d else xs
+  let mut sums : Array (Float × Float × Float) := #[]
+  for d in mine do
+    let xs ← diffsOf s g d (← resultsOf s d ids)
+    if sums.isEmpty then sums := xs.map fun _ => (0.0, 0.0, 0.0)
+    sums := sums.zipWith (fun (n, a, b) x => if x.isNaN then (n, a, b) else (n + 1.0, a + x, b + x * x)) xs
+  return sums
+
+/--
+The standard error of a pair's mean from its `pairSums`: the standard deviation of the per-deal
+differences over the root of their number.
+
+It estimates the same quantity as the bootstrap of the ranking (`Ranking.rank`), whose intervals the website
+shows. Both take one number per deal, `diffsOf`, and the plain mean of these numbers; for `cross` that number is
+`Cross.duels` in both places. The bootstrap draws whole deals, so it, too, knows only the spread between deals. How
+many line-ups a deal averages over changes the spread of its number, not the weight of the deal: the numbers of
+different deals stay independent, and their variance includes that they are not equally precise. So the
+formula holds with any number of line-ups per deal (`testStandardError` compares the two).
+-/
+def stdErrorOf (n a b : Float) : Float :=
+  let mean := a / n
+  Float.sqrt (max 0.0 (b / n - mean * mean) / (n - 1.0))
+
 /-- The leagues and game types whose results are precise, for every pair that has `catchUp` deals; an engine
-with less catches up on the old deals first. -/
+with less catches up on the old deals first. In `cross` a pair of players meets on at least one deal in `thin`. -/
 def settled (s : Queue.Settings) (ms : Array Member) (idx : Index) (precision : Float) : IO (Array String) := do
   let ids : Std.HashSet String := Std.HashSet.ofArray (ms.map (·.id))
   let mut out := #[]
   for g in groups s ms do
-    let mine := idx.fold (init := #[]) fun xs _ d => if d.league == g.league && d.stratum == g.stratum then xs.push d else xs
-    -- number, sum and sum of squares per pair
-    let mut sums : Array (Float × Float × Float) := #[]
-    for d in mine do
-      let xs ← diffsOf s g d (← resultsOf s d ids)
-      if sums.isEmpty then sums := xs.map fun _ => (0.0, 0.0, 0.0)
-      sums := sums.zipWith (fun (n, a, b) x => if x.isNaN then (n, a, b) else (n + 1.0, a + x, b + x * x)) xs
-    let enough := sums.filter fun (n, _, _) => n ≥ (max 2 (s.catchUp * weight g.league)).toFloat
-    if !enough.isEmpty && enough.all fun (n, a, b) =>
-        let mean := a / n
-        precise precision mean (1.96 * Float.sqrt (max 0.0 (b / n - mean * mean) / (n - 1.0))) then
+    let sums ← pairSums s g idx ids
+    let least := s.catchUp * weight g.league / (if g.league == "cross" then max 1 s.thin else 1)
+    let enough := sums.filter fun (n, _, _) => n ≥ (max 2 least).toFloat
+    if !enough.isEmpty && enough.all fun (n, a, b) => precise precision (a / n) (1.96 * stdErrorOf n a b) then
       out := out.push g.key
   return out
 
@@ -239,9 +257,14 @@ def results (s : Queue.Settings) (files : Array File) (entries : Array Engine) (
         (g.stratum, g.players.map fun x => (ps.findIdx? (· == x)).getD 0)
       let seed := (fnv s!"{s.seed}/crossplay/bootstrap").toNat
       let names := ps.map name
-      j := j.setObjVal! "roles" (Json.mkObj [("ratings", CrossPlay.ratingsJson cs names sts seats seed),
-        ("by_game", if sts.size ≤ 1 then Json.mkObj [] else Json.mkObj (sts.toList.map fun st =>
-          (st.1, CrossPlay.ratingsJson cs names #[st] seats (seed + 3 + (fnv st.1).toNat % 1000000))))])
+      -- nearly all of the time goes into the bootstrap of the win model, so the ratings of all game types
+      -- and of each one are fitted at the same time; every one has its own seed
+      let games := seats
+      let overall := Task.spawn fun _ => CrossPlay.ratingsJson cs names sts games seed
+      let byGame := (if sts.size ≤ 1 then [] else sts.toList).map fun st => (st.1, Task.spawn fun _ =>
+        CrossPlay.ratingsJson cs names #[st] games (seed + 3 + (fnv st.1).toNat % 1000000))
+      j := j.setObjVal! "roles" (Json.mkObj [("ratings", overall.get),
+        ("by_game", Json.mkObj (byGame.map fun (g, r) => (g, r.get)))])
     leagues := leagues ++ [(l, j)]
   -- the submissions: what the last run found, the counters of all runs with this version
   let subs := entries.map fun e =>
@@ -257,7 +280,7 @@ def results (s : Queue.Settings) (files : Array File) (entries : Array Engine) (
     let hello := Tournament.helloOf last
     let counters (l : String) : LeagueCounters :=
       all.foldl (fun c x => c.merge (LeagueCounters.ofJson (get x ["leagues", l]))) {}
-    let solved := all.findSome? fun x => match get x ["open"] with
+    let solved := all.reverse.findSome? fun x => match get x ["open"] with
       | .null => none
       | o => some ("open", o)
     let plays := Queue.leagues.toList.filterMap fun l =>
@@ -284,7 +307,7 @@ def results (s : Queue.Settings) (files : Array File) (entries : Array Engine) (
       ("deals", Lean.toJson play),
       ("deals_by_league", Json.mkObj (deals.toList.map fun (l, n) => (l, Lean.toJson n)))])),
     ("store", Json.mkObj [("games", Lean.toJson games), ("harness", Lean.toJson harnessVersion),
-      ("files", Lean.toJson files.size)]),
+      ("files", Lean.toJson files.size), ("duplicates", Lean.toJson (duplicates files idx))]),
     ("submissions", Json.arr subs),
     ("tournament", Json.mkObj [("boot", Lean.toJson boot), ("provisional", Json.mkObj provisional),
       ("leagues", Json.mkObj (leagues ++ cross))])]

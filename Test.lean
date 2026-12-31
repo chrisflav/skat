@@ -1829,7 +1829,8 @@ def testStore : TestM Unit := do
     (cardsOf a r).toOption == some "" && (resultOf deal a "").toOption.map (·.points) == some r.tournamentPoints)
 
 /-- The harness version covers these games: if this fails because of an intended change of the
-rules, the deals or the house agent, raise `Store.harnessVersion` and update the numbers. -/
+rules, the deals, the house agent or the share of the line-ups per deal, raise `Store.harnessVersion`
+and update the numbers. -/
 def testHarnessVersion : TestM Unit := do
   let deal := Tournament.dealOf 1 "full" "deals" 1
   let ag := #v[← AI.houseAgent 7, ← AI.houseAgent 8, ← AI.houseAgent 9]
@@ -1837,29 +1838,50 @@ def testHarnessVersion : TestM Unit := do
   let cards ← match a with
     | some x => do IO.ofExcept (cardsOf a (← playAuctioned ag deal x))
     | none => pure ""
-  check "store: harness version" (harnessVersion == 1 && (biddingJson b).compress ++ cards == "[\"18+20+pp\",\"spades\",\"HK HA\"]5tBm91LO")
+  check "store: harness version" (harnessVersion == 1 && ({} : Queue.Settings).thin == 4 && (biddingJson b).compress ++ cards == "[\"18+20+pp\",\"spades\",\"HK HA\"]5tBm91LO")
     ((biddingJson b).compress ++ cards)
+  -- and the games the harness sets up, one per game type
+  for (stratum, pinned) in [("suit", "1 spades Gtb9zsKG"), ("grand", "0 grand 8U7PYHR"), ("null", "0 null of-Ik-3")] do
+    let some p := Protocol.patternOf? stratum | check "store: harness version" false stratum
+    let setup := setupFor p (Tournament.dealOf 1 "play" stratum 1)
+    let cards ← IO.ofExcept (cardsOf (ofSetup setup) (← playSetup ag setup))
+    let text := s!"{setup.declarer.val} {Protocol.gameName setup.contract} {cards}"
+    check s!"store: harness version, {stratum}" (text == pinned) text
+
+/-- Every game and auction of the store, whoever played them when. -/
+def playedIn (fs : Array File) : List String := (((index fs).toArray.map fun (k, d) =>
+  s!"{k}: {sortedGames d} {((d.auctions.map fun (l, i) => s!"{l}{repr d.biddings[i]?}").qsort (· < ·)).toList}").qsort (· < ·)).toList
 
 def testQueue : TestM Unit := do
-  check "queue: a Latin square of line-ups" ((List.range 3).all fun d =>
-    let ls := lineups #["a", "b", "c"] 3 d
-    ls.size == 9 && ["a", "b", "c"].all fun x => (List.range 3).all fun k => (ls.filter (·[k]! == x)).size == 3)
-  let all := (List.range 3).toArray.flatMap (lineups #["a", "b", "c"] 3)
-  check "queue: together they are all" (all.toList.eraseDups.length == 27)
+  -- one part of the line-ups per deal, whoever else takes part
+  let ids := #["a@1", "b@1", "c@1", "d@1", "e@1"]
+  let sorted (ls : Array Lineup) : List Lineup := (ls.qsort fun x y => toString x < toString y).toList
+  check "queue: every engine is equally often in every seat" ((List.range 8).all fun d =>
+    let ls := lineups ids 4 d
+    ids.all fun x => (List.range 3).all fun k => (ls.filter (·[k]! == x)).size == (ls.filter (·[0]! == x)).size)
+  check "queue: any four deals in a row have every line-up once" ([0, 1, 2, 7].all fun d =>
+    sorted ((Array.range 4).flatMap fun k => lineups ids 4 (d + k)) == sorted (lineups ids 1 0))
+  check "queue: the line-ups do not depend on the others or the order" ((List.range 8).all fun d =>
+    sorted (lineups #["d@1", "b@1", "a@1"] 4 d) == sorted ((lineups ids 4 d).filter (·.all #["a@1", "b@1", "d@1"].contains)))
+  let cross : Group := { league := "cross", stratum := "deals", bidders := ids, players := ids }
+  let met := (List.range 16).flatMap fun d => (cross.bidLineups {} d).toList.flatMap fun b =>
+    (cross.playLineups {} d).toList.map fun p => (b, p)
+  check "queue: 16 deals have every line-up of bidders with every one of players" (met.length == 125 * 125 &&
+    (Std.HashSet.ofList met).size == 125 * 125)
   check "queue: days" (dayOf "2027-01-01" == (dayOf "2026-12-31T10:00:00Z").map (· + 1) &&
     dayOf "2028-03-01" == (dayOf "2028-02-28").map (· + 2) && dayOf "" == none)
-  let s : Queue.Settings := { first := 2, catchUp := 4, growth := 3 }
+  let s : Queue.Settings := { first := 2, catchUp := 4, growth := 3, thin := 1 }
   let old := { s with growth := 0 }
   -- one run: its queue, and the files with its games (written and read again)
   let go (s : Queue.Settings) (files : Array File) (ms : Array Member) (date : String) :
       TestM (Array Item × Array File) := do
     let todo := items s ms (index files) (resting s files ms date)
     let deals ← Queue.run s todo (index files) testFactory 2
-    let f : File := { header := { date, engines := ms.map (·.engine) }, deals }
+    let f : File := { header := { date, engines := ms.map (·.engine), caughtUp := caughtUp s files (index files) deals }, deals }
     match f.text.bind (File.parse · 1) with
     | .error e => check "queue: the file is read again" false e; return (todo, files)
     | .ok g =>
-      check "queue: the file is read again" (g.deals.map sortedGames == deals.map sortedGames &&
+      check "queue: the file is read again" (g.header.caughtUp == f.header.caughtUp && g.deals.map sortedGames == deals.map sortedGames &&
         g.deals.map (·.auctions.size) == deals.map (·.auctions.size) && g.deals.map (·.key) == deals.map (·.key))
       return (todo, files.push g)
   let count (f : File) (l : String) (p : DealGames → Nat) := f.deals.foldl (fun n d => if d.league == l then n + p d else n) 0
@@ -1909,20 +1931,56 @@ def testQueue : TestM Unit := do
   check "queue: a large difference needs less precision" (Rate.precise 0.5 20 1.9 && !Rate.precise 0.5 3 0.6 && Rate.precise 0.5 0 0.5)
   -- engines that were done with a deal at different times, one of them absent, still meet: every
   -- line-up is there once, as if all had been there from the start
-  let every := { s with allLineups := true }
-  let abs := #[house, testMember "alpha", testMember "beta"]
-  let (_, fs) ← go every #[] (abs.extract 0 2) "2026-12-01T00:00:00Z"
-  let (_, fs) ← go { every with growth := 0 } fs #[house, testMember "beta"] "2026-12-02T00:00:00Z"
-  let (todo, fs) ← go { every with growth := 0 } fs abs "2026-12-03T00:00:00Z"
-  check "queue: engines that never met are missing" (!todo.isEmpty)
-  let (_, atOnce) ← go every #[] abs "2026-12-01T00:00:00Z"
-  let close (x : Float) := Rate.settled { every with catchUp := 3 } abs (index atOnce) x
-  check "queue: not precise yet" ((← close 0.001).size < 5 && (← close 1000).size == 5) s!"{← close 0.001}"
-  let played (fs : Array File) : List String := (((index fs).toArray.map fun (k, d) =>
-    s!"{k}: {sortedGames d} {((d.auctions.map fun (l, i) => s!"{l}{repr d.biddings[i]?}").qsort (· < ·)).toList}").qsort (· < ·)).toList
-  check "queue: the same games in any order of arrival" (played fs == played atOnce)
-  let (todo, _) ← go { every with growth := 0 } fs abs "2026-12-04T00:00:00Z"
-  check "queue: then nothing is missing" todo.isEmpty s!"{todo.size}"
+  for thin in [1, 4] do
+    let every := { s with thin }
+    let abs := #[house, testMember "alpha", testMember "beta"]
+    let (_, fs) ← go every #[] (abs.extract 0 2) "2026-12-01T00:00:00Z"
+    let (_, fs) ← go { every with growth := 0 } fs #[house, testMember "beta"] "2026-12-02T00:00:00Z"
+    let (todo, fs) ← go { every with growth := 0 } fs abs "2026-12-03T00:00:00Z"
+    check "queue: engines that never met are missing" (!todo.isEmpty)
+    let (_, atOnce) ← go every #[] abs "2026-12-01T00:00:00Z"
+    let close (x : Float) := Rate.settled { every with catchUp := 3 } abs (index atOnce) x
+    check "queue: not precise yet" ((← close 0.001).size < 5 && (← close 1000).size == 5) s!"{← close 0.001}"
+    check "queue: the same games in any order of arrival" (playedIn fs == playedIn atOnce)
+    let (todo, _) ← go { every with growth := 0 } fs abs "2026-12-04T00:00:00Z"
+    check "queue: then nothing is missing" todo.isEmpty s!"{todo.size}"
+  -- the default share of the line-ups, with enough engines that it matters, joining one by one and
+  -- listed in another order
+  let part := { s with thin := 4, first := 3, growth := 3 }
+  let five := #[house, testMember "alpha", testMember "beta", testMember "gamma", testMember "delta"]
+  let (_, start) ← go part #[] five "2026-12-01T00:00:00Z"
+  let mut fs := (← go part #[] (five.extract 0 2) "2026-12-01T00:00:00Z").2
+  for ms in [#[house, five[2]!, five[1]!], #[house, five[3]!, five[1]!], #[house, five[4]!, five[2]!, five[3]!, five[1]!]] do
+    fs := (← go { part with growth := 0 } fs ms "2026-12-02T00:00:00Z").2
+  check "queue: one part of the line-ups: the same games in any order of arrival" (playedIn fs == playedIn start)
+  check "queue: one part of the line-ups: fewer than all" (count start[0]! "play" (·.games.size) < 9 * 125 &&
+    count start[0]! "cross" (·.auctions.size) < 6 * 125 && count start[0]! "cross" (·.auctions.size) > 0)
+  -- the first update of an engine that was there all along
+  let one := #[house, testMember "alpha", testMember "other"]
+  let (_, night) ← go s #[] one "2026-12-01T00:00:00Z"
+  check "queue: new deals are not catching up" night[0]!.header.caughtUp.isEmpty
+  let two := #[house, testMember "alpha" "2", testMember "other"]
+  let (todo, night) ← go old night two "2026-12-02T00:00:00Z"
+  check "queue: the first update catches up at once" (todo.any (·.step == 1) && night.back!.header.caughtUp == #["alpha@2"])
+    s!"{(todo.map (·.step)).toList} {night.back!.header.caughtUp}"
+  -- the next update a day later waits, also after a night with new deals, in which it does not take part
+  let three := #[house, testMember "alpha" "3", testMember "other"]
+  let (todo, night) ← go { s with growth := 6, target := 6 } night three "2026-12-03T00:00:00Z"
+  check "queue: the next update waits" (todo.any (·.step == 2) && todo.all fun i => i.step == 0 || i.step == 2 && !i.group.players.contains "alpha@3")
+  check "queue: a waiting version is not caught up" night.back!.header.caughtUp.isEmpty
+  check "queue: it still waits the next day" ((resting s night three "2026-12-04T00:00:00Z") == #["alpha@3"])
+  check "queue: an old version that comes back does not wait" ((resting s night one "2026-12-04T00:00:00Z").isEmpty)
+  -- deals that a failed shard did not play: the first ones always, the others with the new deals
+  let lost (p : DealGames → Bool) := index #[{ night[0]! with deals := night[0]!.deals.filter (!p ·) }]
+  check "queue: lost first deals are played again" (((items old one (lost fun d => d.key == "play|suit|1")).map fun i => (i.key, i.step)) ==
+    #[("play|suit|1", 0)])
+  let gap := lost fun d => d.league == "full" && d.deal == 4
+  check "queue: other lost deals are new deals again" ((items old one gap).isEmpty &&
+    (items s one gap).any fun i => i.key == "full|deals|4" && i.step == 2)
+  -- games that are there twice count once
+  let twice := night.push night[0]!
+  check "store: no game counts twice" (duplicates night (index night) == 0 &&
+    duplicates twice (index twice) == night[0]!.deals.foldl (fun n d => n + d.games.size) 0 && playedIn twice == playedIn night)
   let all := items s more {}
   check "queue: shards split the items" ((shard all 0 3).size + (shard all 1 3).size + (shard all 2 3).size == all.size)
   -- the results of the store
@@ -1944,6 +2002,33 @@ def testQueue : TestM Unit := do
     (Rate.membersOf #[flaky.back!] entries).size == 1 && (lastEntry #[flaky.back!] entries[0]!).isSome)
   check "rate: an entry that never ran" (Tournament.get ((Tournament.arrOf (Tournament.get
     (← Rate.results s files (entries.push { name := "gamma", version := "1" }) 0 "" "") ["submissions"]))[3]!) ["error"] != .null)
+
+/-- The stop rule's standard error is that of the ranking's bootstrap, also where the deals of `cross` have
+different numbers of line-ups. -/
+def testStandardError : TestM Unit := do
+  let ms := #[{ engine := house : Member }, testMember "alpha", testMember "beta"]
+  let s : Queue.Settings := { leagues := #["cross"], growth := 60 }
+  let idx := index #[{ header := {}, deals := ← Queue.run s (items s ms {}) {} testFactory 4 }]
+  let ids : Std.HashSet String := Std.HashSet.ofArray (ms.map (·.id))
+  let some g := (groups s ms)[0]? | check "standard error: a group" false
+  let mut deals : Array Cross.DealSum := #[]
+  let mut sizes : Array Nat := #[]
+  for (_, d) in idx.toArray.qsort (fun a b => a.2.deal < b.2.deal) do
+    let rows ← Rate.rowsOf s g d (← Rate.resultsOf s d ids)
+    if rows.isEmpty then continue
+    deals := deals.push (Cross.dealSum 3 3 rows)
+    sizes := sizes.push (rows.map (·.players)).toList.eraseDups.length
+  check "standard error: the deals have different numbers of line-ups" (sizes.toList.eraseDups.length > 1) s!"{sizes}"
+  let sums ← Rate.pairSums s g idx ids
+  match Cross.rate 3 3 deals 2000 1 with
+  | none => check "standard error: rated" false
+  | some r =>
+    let leads := r.bidRanking.leads ++ r.playRanking.leads
+    check "standard error: every pair" (sums.size == 6 && leads.size == 6)
+    for (l, n, a, b) in leads.zip sums do
+      let e := Rate.stdErrorOf n a b
+      check "standard error: the same mean" (near l.diff.rating (a / n)) s!"{l.diff.rating} {a / n}"
+      check "standard error: that of the bootstrap" (e > 0 && (l.diff.stderr / e - 1).abs < 0.1) s!"{l.diff.stderr} {e}"
 
 /-- Rows of made-up games whose leads follow the model exactly. -/
 def testCross : TestM Unit := do
@@ -2026,6 +2111,7 @@ def main : IO UInt32 := do
     testHarnessVersion
     testQueue
     testCross
+    testStandardError
     testLateEngines
     testPlay).run {}
   IO.println s!"{t.passed} passed, {t.failed} failed"

@@ -115,31 +115,37 @@ page of the website explains the statistics.
 **The leaderboard** (`skat-league queue`, `fill` and `rate`) keeps every game it ever played and
 only plays what is missing (`Skat/League/Queue.lean`):
 
-- **play**: every assignment of the participants to the three seats (from 8 participants on a balanced
-  part of them). The pair matches of a tournament are among them; the others show how an engine
-  defends next to a different partner.
+- **play**: the pair matches of a tournament, all line-ups of one or two engines, on every deal. In
+  addition line-ups of three different engines, which show how an engine defends next to a different
+  partner: a quarter of them per deal.
 - **cross**: every seat has a bidder and a card player, which may be different engines. All
-  line-ups of bidders that come to the same auction share the games played after it, and the players
-  take the seats in a Latin square. `Skat/League/Cross.lean` fits, in points per seat-game, how
+  line-ups of bidders that come to the same auction share the games played after it. Every deal has a quarter
+  of the line-ups, of bidders and of players. `Skat/League/Cross.lean` fits, in points per seat-game, how
   well an engine **bids**, how well it **plays**, and the **interaction**: what a bidder and a player
   gain together beyond both strengths. The bidders and the players are **ranked** by Copeland score and Nash
   average like the participants of the other leagues, from direct duels in the same games.
 - **full**: whole deals, every pair in all six seatings, the same process bidding and playing.
 
+Which quarter it is depends on the engines of a line-up and the number of the deal only, so the store
+ends up with the same games in whatever order engines join, leave or are listed. A line-up is played in all its
+orders on the same deal, and any four deals in a row have every line-up once: every two engines meet equally often.
+
 New engines and new versions come first: they get the first deals of every league, then catch up
 on the deals of the others, playing only the line-ups they are part of, and only then everyone gets
 new deals. A league or game type gets no more of them once the 95% interval of every pair is within ±1 point per
 seat-game, the margin of equal strength (or 10% of the difference, if that is more), and at most 5000 per game type of the play league and
-10,000 of the other two: then there is nothing left to do until an engine changes. No game is ever played twice. A submission catches up with a new version at most every 28 days; until then the
-version has the first deals only. While an engine has less than half of the deals of the others it
+10,000 of the other two: then there is nothing left to do until an engine changes. No game is ever played twice. A submission catches up on old deals at most every 28 days; until then a newer
+version has the first deals only. (New deals everyone plays do not count as catching up.) While an engine has less than half of the deals of the others it
 is marked as provisional.
 
 **The store of games** (`Skat/League/Store.lean`) is a directory of text files, one per shard of a
 run. A game is its cards, each written as its position among the legal ones: about 10 bytes per game after
 gzip, from which `rate` plays it again. So the store has everything for later evaluations, and the
 website offers it for download (`data/games.json` lists the files in `data/games/`). It
-depends on the engines' versions and on `harnessVersion`, which must be raised when a change of the rules, the
-deals or the house agent changes games (`lake test` notices it); the leaderboard then starts anew.
+depends on the engines' versions (for a directory of this repository the git tree of its files and of the `code` its
+manifest names) and on `harnessVersion`, which must be raised when a change of the rules, the
+deals or the house agent changes games, or when the share of the line-ups per deal changes (`lake test` notices it); the leaderboard then starts anew.
+A file holds at most 64 engines.
 
 **Cross-play** (`skat-league crossplay`, `Skat/League/CrossPlay.lean`, a prototype) asks what
 the pair matches cannot: in them a participant always defends next to a copy of itself, so
@@ -365,7 +371,7 @@ deal, pair and game type; the workflow keeps the shards as artifacts for 90 days
   are narrow enough. Then one `league` job
   per shard (a matrix of at most 16, below the 20 jobs GitHub runs at once, so that CI is not held up)
   runs the registry entries in the sandbox (`contents: read`, no secrets), starts no deal after
-  280 minutes and uploads its games (`fill` also writes them every 5 minutes, so a shard that is stopped keeps them). If a shard fails, its deals stay in the queue. The `site`
+  280 minutes and uploads its games (`fill` also writes them every 5 minutes, so a shard that is stopped keeps them). If a shard fails, the next nightly run plays its deals, unless the results are precise enough without them (the first deals of an engine are always filled in). The `site`
   job, which runs no submission code, adds the games to the store, rates all of it, adds the results to
   the history and builds the site; the `deploy` job, the only one with `pages: write` and `id-token: write`,
   publishes it with `actions/deploy-pages`. The games and the history of results live on the
@@ -374,7 +380,8 @@ deal, pair and game type; the workflow keeps the shards as artifacts for 90 days
   `scripts/fetch_published_runs.sh` (tested by `tests/fetch-runs/test.sh`) starts a new history only
   when dispatched with `fresh-history`, or if the site answers 404 for `data/runs.json` and no
   Leaderboard run has succeeded before, and `scripts/fetch_games.sh` (`tests/fetch-games/test.sh`) fails if the site has fewer files of games than
-  the latest results were made from. Every request carries the run id as a query, so the CDN of
+  the latest results were made from. The other jobs check the SHA-256 of the games against an output of `plan`, so
+  a job that runs submissions cannot replace the past games. Every request carries the run id as a query, so the CDN of
   GitHub Pages, which caches for 10 minutes, cannot serve an old copy. Each run's results and games
   are also kept as workflow artifacts for 90 days. Runs never overlap: a run waits for the one in
   progress. While one waits, a newer push replaces it (GitHub keeps at most one pending run per

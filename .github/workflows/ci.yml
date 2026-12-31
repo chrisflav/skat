@@ -235,7 +235,8 @@ jobs:
       - name: The store of games in containers
         run: |
           mkdir -p sgames sruns
-          small="--games suit --first 1 --store sgames --path examples/random-python --path examples/house"
+          # every line-up: two engines on two deals are too few for one part of them
+          small="--games suit --first 1 --all-lineups --store sgames --path examples/random-python --path examples/house"
           for k in 0 1; do
             .lake/build/bin/skat-league fill --sandbox docker --quiet --leagues play,full,cross \
               $small --growth 0 --minutes 30 --parallel 2 --shard "$k/2" --json "shard$k.jsonl"
@@ -245,7 +246,7 @@ jobs:
           cat store.md >> "$GITHUB_STEP_SUMMARY"
           jq -e '[.submissions[] | select(.error)] | length == 0' sruns/store.json
           jq -e '.tournament.leagues.play.ranking | length == 3' sruns/store.json
-          jq -e '.tournament.leagues.cross | .bidding.ranking, .play.ranking | length == 2' sruns/store.json
+          jq -e '.tournament.leagues.cross | (.bidding.ranking | length == 2) and (.play.ranking | length == 2)' sruns/store.json
           .lake/build/bin/skat-league queue $small --leagues play,full,cross --growth 0 --json queue.json
           jq -e '.shards == 0' queue.json
           gzip -9 -n sgames/*.jsonl
